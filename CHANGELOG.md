@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.2.5
+
+- **Fix: the second gun now stays in your left hand.** It used to float and spin around your body
+  instead of following the hand. The cause was its angle: the mod gave the game degrees where the
+  game expects radians, so the gun was turned to a scrambled angle, and that was recomputed and
+  re-attached every frame.
+- The off-hand gun is now attached to the left hand once and moves with it through idle, walking,
+  aiming and firing. It holds the gun the way your right hand holds its gun (the right-hand grip,
+  measured from your character and mirrored). While you aim or shoot it lines up with your right gun.
+- The menu's "Dynamic Aim Tracking" is now "Mirror Right-Hand Grip" (on by default). Turn it off to
+  use the grip profiles (Auto / Pistol / SMG / Rifle) and the fine-tune angles; those angles now work
+  as degrees, as the menu shows.
+
 ## v0.2.4
 
 - **Fix: no more crash when the menu opens.** The previous release was built on a VIper menu change (text that shrinks to fit) that made the game crash with a "device removed" error whenever this mod's menu opened. The menu is back to the VIper 0.2.24 one; your keys and settings are kept (VIper 8711262f).

@@ -2,6 +2,6 @@
 id = "dual-wield"
 dll = "viper_dual_wield.dll"
 name = "Dual Wield (Shoot 2 Guns)"
-description = "Shoot two guns at once with a visible 3D off-hand weapon in your left hand! v0.2.2 mirrors live weapon shader textures from your right-hand gun onto the off-hand prop, adds Dynamic Aim Tracking (aligns the off-hand barrel straight at your crosshair while aiming/firing with snappy recoil kick, and mirrors your right-hand carry stance while walking), plus Auto/Pistol/SMG/Rifle grip profiles."
+description = "Shoot two guns at once with a visible 3D off-hand weapon in your left hand! The second gun stays in your left hand through idle, walking, aiming and firing (held like your right-hand gun, mirrored), lines up with your right gun while you aim, and copies your right-hand gun's textures. Pick any weapon as the off-hand gun or mirror the one you hold; Auto/Pistol/SMG/Rifle grip profiles with fine-tune angles."
 license = "GPL-3.0-or-later"
 abi = 2

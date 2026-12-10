@@ -1,4 +1,4 @@
-//! Dual Wield (`viper_dual_wield` v0.2.2): Visibly hold & shoot 2 guns at once in GTA VI!
+//! Dual Wield (`viper_dual_wield`): Visibly hold & shoot 2 guns at once in GTA VI!
 //!
 //! Spawns a real off-hand weapon prop attached to the player's left hand (`BONE_L_HAND`,
 //! `0xA49B_BD43`) via GTA VI's `ATTACH_ENTITY_TO_ENTITY` (`0x54F8_6920_9464_42C7`) with
@@ -7,14 +7,13 @@
 //! you holster, switch weapons, enter a vehicle, swap characters, enter a cutscene, die, or
 //! disable/unload the mod.
 //!
-//! v0.2.2 polish:
 //! - Mirrors per-instance RAGE9 shader texture views from the live right-hand weapon `CObject`
 //!   onto the spawned off-hand weapon prop so textures/finishes match.
-//! - Dynamically aligns the off-hand gun's orientation in `BONE_L_HAND` space every tick:
-//!   aims the barrel straight at your crosshair (with recoil kick on every shot) while aiming
-//!   or shooting, and mirrors your right-hand weapon's carry stance across your body while idle.
-//! - Adds weapon-class grip profiles (`Auto`, `Pistol`, `SMG`, `Rifle`), improved static
-//!   left-hand mirror compensation, and per-class muzzle tip offsets.
+//! - Attaches the off-hand gun to `BONE_L_HAND` once, with the right hand's grip mirrored into the
+//!   left hand (measured live per weapon model; bind-pose left/right fix-up), so the game carries it
+//!   with the hand through every animation. While aiming or shooting it is kept parallel to the
+//!   right-hand gun. `ATTACH_ENTITY_TO_ENTITY` takes its rotation in radians.
+//! - Weapon-class grip profiles (`Auto`, `Pistol`, `SMG`, `Rifle`) when the mirrored grip is off.
 
 #![no_std]
 
@@ -28,7 +27,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use viper::controls::{self, Control};
-use viper::facial::{quat_normalize, quat_rotate_vec3, SkeletonBufferView};
+use viper::facial::{quat_mul, quat_normalize, quat_rotate_vec3, SkeletonBufferView};
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
 use viper::native_mesh::{
     self, ped_skeleton, skeleton_bone_index,
@@ -44,7 +43,7 @@ use viper_rt::sys;
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.2.4";
+const MOD_VERSION: &str = "0.2.5";
 
 const CTRL_ATTACK2: Control = Control::named("INPUT_ATTACK2");
 const CTRL_VEH_ATTACK: Control = Control::named("INPUT_VEH_ATTACK");
@@ -56,11 +55,9 @@ const CTRL_VEH_GUN_TRIGGER: Control = Control::named("INPUT_VEH_GUN_TRIGGER");
 // their paired off-hand shot, and minimum interval (ms) to suppress any async `last_fired_ms` echo
 // produced by our own `SHOOT_SINGLE_BULLET_BETWEEN_COORDS` call.
 const ATTACK_GRACE_MS: u64 = 180;
+// The off-hand gun keeps aiming with the right one this long after an off-hand shot (ms).
+const AIM_HOLD_AFTER_SHOT_MS: u64 = 350;
 const MIN_OFFHAND_INTERVAL_MS: u64 = 65;
-
-// Recoil kick & post-shot aim-hold durations (ms).
-const RECOIL_DURATION_MS: u64 = 110;
-const POST_SHOT_AIM_HOLD_MS: u64 = 350;
 
 // Maximum ticks to wait for a newly spawned off-hand CObject's drawable/shader group to initialize.
 const MAX_TEX_SYNC_ATTEMPTS: u8 = 12;
@@ -79,6 +76,9 @@ const EQUIP_COMPONENT_SIG: [u8; 16] = [
     0x00, 0x00, 0x06, 0x00, 0x75, 0x3A, 0x81, 0xE1,
 ];
 const C25_CURRENT_RIGHT: usize = 0x88;
+const BONE_R_HAND: u32 = g_layout::native_mesh::BONE_R_HAND;
+// A weapon model's side axis (barrel +X, sights +Z).
+const GUN_SIDE_AXIS: usize = 1;
 
 const PAGE_MAIN: u32 = 0;
 const PAGE_CATEGORIES: u32 = 1;
@@ -152,14 +152,6 @@ fn cross(a: Vec3, b: Vec3) -> Vec3 {
 fn normalize(v: Vec3) -> Option<Vec3> {
     let len = v.length();
     (len.is_finite() && len > 1e-5).then(|| v * (1.0 / len))
-}
-
-fn lerp_dir(prev: Option<Vec3>, target: Vec3, alpha: f32) -> Vec3 {
-    let Some(p) = prev else {
-        return target;
-    };
-    let blended = p * (1.0 - alpha) + target * alpha;
-    normalize(blended).unwrap_or(target)
 }
 
 fn apply_basis(b: [Vec3; 3], v: Vec3) -> Vec3 {
@@ -406,6 +398,167 @@ fn left_hand_world_pos(me: &Ped<'_>) -> Option<Vec3> {
     left_hand_world_frame(me).map(|(pos, _)| pos)
 }
 
+/// A 3x3 rotation as its three columns (the images of the local X, Y, Z axes in the parent frame).
+type Mat3 = [Vec3; 3];
+
+fn abs(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+fn v3(a: [f32; 3]) -> Vec3 {
+    Vec3::new(a[0], a[1], a[2])
+}
+
+fn quat_mat(q: [f32; 4]) -> Mat3 {
+    let q = quat_normalize(q);
+    [
+        v3(quat_rotate_vec3(q, [1.0, 0.0, 0.0])),
+        v3(quat_rotate_vec3(q, [0.0, 1.0, 0.0])),
+        v3(quat_rotate_vec3(q, [0.0, 0.0, 1.0])),
+    ]
+}
+
+/// `a^T * v`: `v` (parent coordinates) in the frame whose axes are `a`'s columns.
+fn mat_t_vec(a: &Mat3, v: Vec3) -> Vec3 {
+    Vec3::new(a[0].dot(v), a[1].dot(v), a[2].dot(v))
+}
+
+/// `a * v`.
+fn mat_vec(a: &Mat3, v: Vec3) -> Vec3 {
+    a[0] * v.x + a[1] * v.y + a[2] * v.z
+}
+
+/// A bone's bind-pose rotation in skeleton object space (bind locals composed up the parent chain).
+fn bind_object_rot(view: &SkeletonBufferView, bone_idx: usize) -> Option<[f32; 4]> {
+    let mut chain: Vec<usize> = Vec::new();
+    let mut cur = Some(bone_idx);
+    while let Some(i) = cur {
+        if chain.len() > 64 {
+            return None;
+        }
+        chain.push(i);
+        cur = view.parent_index(i);
+    }
+    let mut q = [0.0, 0.0, 0.0, 1.0];
+    for &i in chain.iter().rev() {
+        q = quat_normalize(quat_mul(q, view.read_bind_local(i)?.rot));
+    }
+    Some(q)
+}
+
+/// The left/right hand axis fix-up `S = L^T * M * R` from the bind pose, where `L` and `R` are the
+/// hands' bind rotations in object space and `M` mirrors object space across the body's middle
+/// plane (`x -> -x`, object X is the ped's right). A transform that is `T` in right-hand space,
+/// mirrored, is `S * T` (translation) and `S * T * G` (rotation, `G` flips the gun's own side axis)
+/// in left-hand space.
+fn hand_mirror_fix(me: &Ped<'_>) -> Option<Mat3> {
+    let skel = ped_skeleton(me);
+    if !plausible(skel) {
+        return None;
+    }
+    let li = skeleton_bone_index(skel, g_layout::native_mesh::BONE_L_HAND)? as usize;
+    let ri = skeleton_bone_index(skel, BONE_R_HAND)? as usize;
+    // SAFETY: `skel` is a live `crSkeleton` returned by `ped_skeleton(me)` and verified plausible.
+    let view = unsafe { SkeletonBufferView::from_skeleton(skel)? };
+    let l = quat_mat(bind_object_rot(&view, li)?);
+    let r = quat_mat(bind_object_rot(&view, ri)?);
+    let mirror = |v: Vec3| Vec3::new(-v.x, v.y, v.z);
+    // Column j of S: R's axis j, mirrored, in L's frame.
+    let s = [
+        mat_t_vec(&l, mirror(r[0])),
+        mat_t_vec(&l, mirror(r[1])),
+        mat_t_vec(&l, mirror(r[2])),
+    ];
+    s.iter().all(|c| c.is_finite() && abs(c.length() - 1.0) < 0.05).then_some(s)
+}
+
+/// World `(position, axes)` of a skeleton bone of `me`.
+fn bone_world_frame(me: &Ped<'_>, bone_id: u32) -> Option<(Vec3, Mat3)> {
+    let skel = ped_skeleton(me);
+    if !plausible(skel) {
+        return None;
+    }
+    let idx = skeleton_bone_index(skel, bone_id)? as usize;
+    // SAFETY: `skel` is a live `crSkeleton` returned by `ped_skeleton(me)` and verified plausible.
+    let view = unsafe { SkeletonBufferView::from_skeleton(skel)? };
+    let obj = view.read_object(view.bone_to_slot(idx)?)?;
+    if !obj.trans[0].is_finite() || !obj.trans[1].is_finite() || !obj.trans[2].is_finite() {
+        return None;
+    }
+    let ped_pos = me.position().ok()?;
+    let [ped_right, ped_fwd, ped_up] = me.basis().ok()?;
+    let to_world = |d: Vec3| ped_right * d.x + ped_fwd * d.y + ped_up * d.z;
+    let pos = ped_pos + to_world(Vec3::new(obj.trans[0], obj.trans[1], obj.trans[2]));
+    let m = quat_mat(obj.rot);
+    Some((pos, [to_world(m[0]), to_world(m[1]), to_world(m[2])]))
+}
+
+/// The off-hand gun's attachment in left-hand space: translation (m) and gun axes (columns).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Grip {
+    pos: Vec3,
+    axes: Mat3,
+}
+
+impl Grip {
+    /// Whether two samples agree (1 cm, ~3 degrees): a sample read while the skeleton and the gun
+    /// were from different frames doesn't.
+    fn close_to(&self, o: &Grip) -> bool {
+        (self.pos - o.pos).length() < 0.01 && (0..3).all(|i| self.axes[i].dot(o.axes[i]) > 0.9985)
+    }
+
+    /// The attachment rotation for `ATTACH_ENTITY_TO_ENTITY`: (pitch, roll, yaw) in radians.
+    fn rot_rad(&self) -> Option<Vec3> {
+        let r = math::rotation_of([self.axes[0], self.axes[1], self.axes[2]]);
+        let v = Vec3::new(r.pitch, r.roll, r.yaw);
+        v.is_finite().then_some(v)
+    }
+}
+
+/// The attachment rotation (radians) that makes the off-hand gun parallel to the right-hand gun
+/// (same barrel line and sight-up), from the left hand where it is now. Used while aiming: the
+/// game's two-handed aim puts the left hand on the right gun, where the mirrored grip would point
+/// the off-hand gun across it.
+fn parallel_to_right_gun(me: &Ped<'_>, rh_obj: usize) -> Option<Vec3> {
+    let (_, hand) = bone_world_frame(me, g_layout::native_mesh::BONE_L_HAND)?;
+    // SAFETY: `rh_obj` is a live CObject from `hand_object_info` (checked against the object pool).
+    let gun = unsafe { engine::basis(rh_obj) };
+    let g = Grip {
+        pos: Vec3::new(0.0, 0.0, 0.0),
+        axes: [mat_t_vec(&hand, gun[0]), mat_t_vec(&hand, gun[1]), mat_t_vec(&hand, gun[2])],
+    };
+    g.rot_rad()
+}
+
+/// Measures the right-hand gun's grip (its pose in right-hand bone space) and mirrors it into
+/// left-hand space.
+fn measure_mirrored_grip(me: &Ped<'_>, rh_obj: usize, fix: &Mat3) -> Option<Grip> {
+    let (hand_pos, hand) = bone_world_frame(me, BONE_R_HAND)?;
+    // SAFETY: `rh_obj` is a live CObject from `hand_object_info` (checked against the object pool).
+    let (gun_pos, gun) = unsafe { (engine::position(rh_obj), engine::basis(rh_obj)) };
+    if !gun_pos.is_finite() || (gun_pos - hand_pos).length() > 0.5 {
+        return None;
+    }
+    let t = mat_t_vec(&hand, gun_pos - hand_pos);
+    // Weapon models point the barrel along +X with the sights up +Z, so +Y is the gun's side axis:
+    // flipped back after the mirror, the gun keeps its handedness (and stays sights-up). A fixed
+    // axis, not one picked from the pose, or the gun could come out rolled upside down.
+    let side = GUN_SIDE_AXIS;
+    let mut axes = [Vec3::new(0.0, 0.0, 0.0); 3];
+    for (i, a) in axes.iter_mut().enumerate() {
+        let local = mat_vec(fix, mat_t_vec(&hand, gun[i]));
+        *a = if i == side { local * -1.0 } else { local };
+    }
+    // Re-orthonormalize (X, then Z, Y = Z x X keeps it right-handed).
+    let x = normalize(axes[0])?;
+    let z = normalize(axes[2] - x * axes[2].dot(x))?;
+    let y = cross(z, x);
+    if y.dot(axes[1]) < 0.9 {
+        return None; // not a proper rotation: the bind-pose fix-up didn't mirror cleanly
+    }
+    Some(Grip { pos: mat_vec(fix, t), axes: [x, y, z] })
+}
+
 struct Natives {
     resolved: bool,
     shoot_ignore: Option<usize>,
@@ -525,7 +678,7 @@ impl Natives {
         target: Handle,
         bone_idx: i32,
         pos_offset: Vec3,
-        rot_deg: Vec3,
+        rot_rad: Vec3,
     ) -> bool {
         self.ensure();
         let Some(handler) = self.attach_entity else {
@@ -533,18 +686,21 @@ impl Natives {
         };
         let mut a = Args::new();
         // ENTITY::ATTACH_ENTITY_TO_ENTITY (14 slots, 0 ret; verified at 0x143c05b90):
-        // (entity1:2, entity2:2, boneIndex:1, pos:2, rotDeg:2,
+        // (entity1:2, entity2:2, boneIndex:1, pos:2, rot:2,
         //  useSoftPinning:1, collision:1, isPed:1, fixedRot:1, rotationOrder:1)
+        // The rotation is in RADIANS (x pitch, y roll, z yaw; applied yaw, then pitch, then roll, as
+        // `math::rotation_of`), measured live 2026-12-10: 90 turned the gun by 90 rad (cos -0.45).
+        // Up to 0.2.4 this was given degrees, which spun the off-hand gun to a scrambled angle.
         a.handle(entity)
             .handle(target)
             .i32(bone_idx)
             .vec3(pos_offset)
-            .vec3(rot_deg)
+            .vec3(rot_rad)
             .bool(false) // useSoftPinning = false
             .bool(false) // collision = false
             .bool(false) // isPed = false
             .bool(true)  // fixedRot = true
-            .i32(2);     // rotationOrder = 2 (YXZ / ZXY intrinsic)
+            .i32(2); // rotationOrder = 2
         // SAFETY: verified ATTACH_ENTITY_TO_ENTITY (0x54F8_6920_9464_42C7) 14-slot layout.
         unsafe { raw::invoke(handler, &a, 0) };
         true
@@ -572,6 +728,10 @@ struct OffhandProp {
     bone_idx: i32,
     textures_synced: bool,
     tex_sync_attempts: u8,
+    /// Attached with a measured (mirrored) grip, not the fallback profile.
+    grip_measured: bool,
+    /// Attached parallel to the right gun (aiming), not with the grip.
+    aim_attached: bool,
 }
 
 impl OffhandProp {
@@ -583,7 +743,7 @@ impl OffhandProp {
 struct State {
     enabled: bool,
     show_prop: bool,
-    aim_tracking: bool,
+    mirror_grip: bool,
     mirror_held: bool,
     second_weapon: Option<Weapon>,
     damage_idx: usize,
@@ -596,8 +756,12 @@ struct State {
     last_offhand_shot_ms: u64,
     last_attack_input_ms: u64,
     primed: bool,
-    smoothed_barrel: Option<Vec3>,
-    smoothed_up: Option<Vec3>,
+    /// Measured mirrored grips, by the right-hand gun's model.
+    grip_cache: BTreeMap<u64, Grip>,
+    /// The last grip sample `(model, grip)`, kept until a second one agrees with it.
+    grip_sample: Option<(u64, Grip)>,
+    /// The bind-pose left/right hand fix-up, for this ped.
+    hand_fix: Option<(usize, Mat3)>,
     offhand_prop: Option<OffhandProp>,
     weapon_model_cache: BTreeMap<u32, u64>,
     natives: Natives,
@@ -611,7 +775,7 @@ impl State {
         Self {
             enabled: false,
             show_prop: true,
-            aim_tracking: true,
+            mirror_grip: true,
             mirror_held: true,
             second_weapon: None,
             damage_idx: 1, // 50
@@ -624,8 +788,9 @@ impl State {
             last_offhand_shot_ms: 0,
             last_attack_input_ms: 0,
             primed: false,
-            smoothed_barrel: None,
-            smoothed_up: None,
+            grip_cache: BTreeMap::new(),
+            grip_sample: None,
+            hand_fix: None,
             offhand_prop: None,
             weapon_model_cache: BTreeMap::new(),
             natives: Natives::new(),
@@ -722,122 +887,86 @@ impl State {
         Vec3::new(cm[0] as f32 * 0.01, cm[1] as f32 * 0.01, cm[2] as f32 * 0.01)
     }
 
+    /// The grip profile's rotation (radians, see `attach_to_bone`).
     fn static_attach_rot(&self) -> Vec3 {
         Vec3::new(
-            self.rot_deg[0] as f32,
-            wrap_deg(self.rot_deg[1] + STATIC_L_HAND_ROLL_COMP_DEG) as f32,
-            self.rot_deg[2] as f32,
+            (self.rot_deg[0] as f32).to_radians(),
+            (wrap_deg(self.rot_deg[1] + STATIC_L_HAND_ROLL_COMP_DEG) as f32).to_radians(),
+            (self.rot_deg[2] as f32).to_radians(),
         )
     }
 
-    /// Computes `(pos_offset, rot_deg)` in `BONE_L_HAND` local space so the off-hand gun:
-    /// - points straight at the camera crosshair (with recoil kick) when aiming or shooting,
-    /// - mirrors the live right-hand weapon's carry angle across the ped's body when idle,
-    /// - and respects any user fine-tune rotation offsets in weapon-local space.
-    fn compute_dynamic_pose(
-        &mut self,
-        g: &Game<'_>,
-        me: &Ped<'_>,
-        src_obj: Option<usize>,
-        active_weapon: Weapon,
-        attack_held: bool,
-        now: u64,
-    ) -> Option<(Vec3, Vec3)> {
-        let (_, [bx_w, by_w, bz_w]) = left_hand_world_frame(me)?;
-        let [ped_right, ped_fwd, ped_up] = me.basis().ok()?;
-        let cam = g.gameplay_camera();
-        let [_cam_right, cam_fwd, cam_up] = math::basis_of(cam.rotation);
-
-        let since_shot = now.saturating_sub(self.last_offhand_shot_ms);
-        let aiming_or_firing =
-            g.is_aiming() || attack_held || (self.last_offhand_shot_ms != 0 && since_shot < POST_SHOT_AIM_HOLD_MS);
-
-        let recoil_t = if self.last_offhand_shot_ms != 0 && since_shot < RECOIL_DURATION_MS {
-            1.0 - (since_shot as f32 / RECOIL_DURATION_MS as f32)
-        } else {
-            0.0
-        };
-
-        let (target_barrel, target_up) = if aiming_or_firing {
-            let kicked = normalize(cam_fwd + cam_up * (0.13 * recoil_t)).unwrap_or(cam_fwd);
-            (kicked, cam_up)
-        } else if let Some(rh_ptr) = src_obj {
-            // Mirror the live right-hand gun's world basis across the ped's sagittal plane (`ped_right`)
-            // so both guns hang/carry symmetrically.
-            // SAFETY: `rh_ptr` is a verified live CObject from `hand_object_info`.
-            let [rh_x, _rh_y, rh_z] = unsafe { engine::basis(rh_ptr) };
-            let mirror = |v: Vec3| v - ped_right * (2.0 * v.dot(ped_right));
-            let mx = normalize(mirror(rh_x));
-            let mz = normalize(mirror(rh_z));
-            match (mx, mz) {
-                (Some(b), Some(u)) => (b, u),
-                _ => (
-                    normalize(ped_fwd * 0.92 - ped_up * 0.35 + ped_right * 0.12).unwrap_or(ped_fwd),
-                    ped_up,
-                ),
+    /// The off-hand gun's attachment `(pos_offset, rot_rad, measured)` in `BONE_L_HAND` space.
+    ///
+    /// The gun is attached once and then rides the left hand bone (the game moves it with the
+    /// animation every frame). With "Mirror Right-Hand Grip" on, the attachment is the right-hand
+    /// gun's own grip mirrored into the left hand (measured live, per weapon model); until it is
+    /// measured, or with the option off, the grip profile. The alignment page's offsets and angles
+    /// apply on top of either.
+    fn grip_pose(&self, active_weapon: Weapon, held_model: Option<u64>) -> (Vec3, Vec3, bool) {
+        if self.mirror_grip {
+            if let Some(grip) = held_model.and_then(|m| self.grip_cache.get(&m)) {
+                let d = [
+                    self.pos_cm[0] - DEFAULT_POS_CM[0],
+                    self.pos_cm[1] - DEFAULT_POS_CM[1],
+                    self.pos_cm[2] - DEFAULT_POS_CM[2],
+                ];
+                let pos = grip.pos + Vec3::new(d[0] as f32 * 0.01, d[1] as f32 * 0.01, d[2] as f32 * 0.01);
+                let mut tuned = *grip;
+                if self.rot_deg != [0, 0, 0] {
+                    let user_r = Rotation {
+                        pitch: (self.rot_deg[0] as f32).to_radians(),
+                        roll: (self.rot_deg[1] as f32).to_radians(),
+                        yaw: (self.rot_deg[2] as f32).to_radians(),
+                    };
+                    let [ux, uy, uz] = math::basis_of(user_r);
+                    tuned.axes = [
+                        apply_basis(grip.axes, ux),
+                        apply_basis(grip.axes, uy),
+                        apply_basis(grip.axes, uz),
+                    ];
+                }
+                if let Some(rot) = tuned.rot_rad() {
+                    return (pos, rot, true);
+                }
             }
-        } else {
-            (
-                normalize(ped_fwd * 0.92 - ped_up * 0.35 + ped_right * 0.12).unwrap_or(ped_fwd),
-                ped_up,
-            )
-        };
-
-        let alpha = if aiming_or_firing { 0.48 } else { 0.25 };
-        let barrel = lerp_dir(self.smoothed_barrel, target_barrel, alpha);
-        let up_hint = lerp_dir(self.smoothed_up, target_up, alpha);
-        self.smoothed_barrel = Some(barrel);
-        self.smoothed_up = Some(up_hint);
-
-        // Build right-handed world basis for the weapon: +X = barrel forward, +Z = sights up, +Y = Z x X.
-        let des_x = normalize(barrel)?;
-        let up_proj = up_hint - des_x * up_hint.dot(des_x);
-        let des_z = normalize(up_proj)
-            .or_else(|| normalize(Vec3::UP - des_x * des_x.z))
-            .or_else(|| normalize(ped_up - des_x * ped_up.dot(des_x)))?;
-        let des_y = normalize(cross(des_z, des_x))?;
-
-        // Compose optional user fine-tune rotation in weapon-local space.
-        let [final_x, final_y, final_z] = if self.rot_deg == [0, 0, 0] {
-            [des_x, des_y, des_z]
-        } else {
-            let user_r = Rotation {
-                pitch: (self.rot_deg[0] as f32).to_radians(),
-                roll: (self.rot_deg[1] as f32).to_radians(),
-                yaw: (self.rot_deg[2] as f32).to_radians(),
-            };
-            let [ux, uy, uz] = math::basis_of(user_r);
-            let w_basis = [des_x, des_y, des_z];
-            [
-                apply_basis(w_basis, ux),
-                apply_basis(w_basis, uy),
-                apply_basis(w_basis, uz),
-            ]
-        };
-
-        // Express desired weapon basis in `BONE_L_HAND` local space.
-        let to_bone = |v: Vec3| Vec3::new(v.dot(bx_w), v.dot(by_w), v.dot(bz_w));
-        let loc_x = to_bone(final_x);
-        let loc_y = to_bone(final_y);
-        let loc_z = to_bone(final_z);
-
-        let r = math::rotation_of([loc_x, loc_y, loc_z]);
-        let rot_deg = Vec3::new(
-            r.pitch.to_degrees(),
-            r.roll.to_degrees(),
-            r.yaw.to_degrees(),
-        );
-        if !rot_deg.is_finite() {
-            return None;
         }
+        (self.attach_pos(Some(active_weapon)), self.static_attach_rot(), false)
+    }
 
-        let mut pos_offset = self.attach_pos(Some(active_weapon));
-        if recoil_t > 0.0 {
-            let recoil_world = cam_fwd * (-0.035 * recoil_t);
-            pos_offset = pos_offset + to_bone(recoil_world);
+    /// Samples the right-hand gun's grip; a model's grip is kept once two samples in a row agree.
+    fn sample_grip(&mut self, me: &Ped<'_>, rh_obj: usize, rh_model: u64) {
+        if !self.mirror_grip || self.grip_cache.contains_key(&rh_model) {
+            return;
         }
-
-        Some((pos_offset, rot_deg))
+        let ped_ptr = me.entity().address();
+        if self.hand_fix.map(|(p, _)| p) != Some(ped_ptr) {
+            self.hand_fix = hand_mirror_fix(me).map(|f| (ped_ptr, f));
+            if let Some((_, f)) = self.hand_fix {
+                viper::log!(
+                    "dual-wield: hand mirror fix-up x=({:.2},{:.2},{:.2}) y=({:.2},{:.2},{:.2}) z=({:.2},{:.2},{:.2})",
+                    f[0].x, f[0].y, f[0].z, f[1].x, f[1].y, f[1].z, f[2].x, f[2].y, f[2].z
+                );
+            }
+        }
+        let Some((_, fix)) = self.hand_fix else { return };
+        let Some(grip) = measure_mirrored_grip(me, rh_obj, &fix) else {
+            self.grip_sample = None;
+            return;
+        };
+        match self.grip_sample {
+            Some((m, prev)) if m == rh_model && prev.close_to(&grip) => {
+                self.grip_cache.insert(rh_model, grip);
+                self.grip_sample = None;
+                self.reattach_needed = true;
+                viper::log!(
+                    "dual-wield: measured grip for model={rh_model:#x}: pos=({:.3},{:.3},{:.3}) x=({:.2},{:.2},{:.2}) z=({:.2},{:.2},{:.2})",
+                    grip.pos.x, grip.pos.y, grip.pos.z,
+                    grip.axes[0].x, grip.axes[0].y, grip.axes[0].z, grip.axes[2].x, grip.axes[2].y, grip.axes[2].z
+                );
+            }
+            _ => self.grip_sample = Some((rh_model, grip)),
+        }
     }
 
     fn by_group(&mut self, g: &Game<'_>) -> BTreeMap<String, Vec<WeaponModel>> {
@@ -851,8 +980,6 @@ impl State {
     }
 
     fn despawn_prop(&mut self, g: Option<&Game<'_>>, reason: &str) {
-        self.smoothed_barrel = None;
-        self.smoothed_up = None;
         let Some(prop) = self.offhand_prop.take() else {
             return;
         };
@@ -905,7 +1032,7 @@ impl State {
         }
     }
 
-    fn sync_offhand_prop(&mut self, g: &Game<'_>, me: &Ped<'_>, attack_held: bool, now: u64) {
+    fn sync_offhand_prop(&mut self, g: &Game<'_>, me: &Ped<'_>, aiming: bool) {
         if !self.enabled || !self.show_prop {
             self.despawn_prop(Some(g), "disabled");
             return;
@@ -939,6 +1066,12 @@ impl State {
             self.despawn_prop(Some(g), "holstered");
             return;
         };
+        // The right-hand gun: its grip is measured once per model and mirrored into the left hand.
+        let held_info = hand_object_info(self.natives.equip_comp_fn, ped_ptr);
+        if let Some((rh_obj, rh_model)) = held_info {
+            self.sample_grip(me, rh_obj, rh_model);
+        }
+        let held_model = held_info.map(|(_, m)| m);
 
         let skel = ped_skeleton(me);
         let Some(bone_idx) = skeleton_bone_index(skel, g_layout::native_mesh::BONE_L_HAND) else {
@@ -969,25 +1102,37 @@ impl State {
                     self.offhand_prop = Some(prop);
                 }
 
-                if self.aim_tracking {
-                    if let Ok(ped_h) = ped_ent.handle() {
-                        if let Some((pos, rot)) =
-                            self.compute_dynamic_pose(g, me, src_obj, active_weapon, attack_held, now)
-                        {
-                            self.reattach_needed = false;
-                            self.natives.attach_to_bone(prop.handle, ped_h, bone_idx, pos, rot);
+                // Attach once; the game then carries the gun with the hand bone every frame. Only a
+                // new measured grip, an alignment change or aiming attaches it again.
+                let (pos, rot, measured) = self.grip_pose(active_weapon, held_model);
+                // Aiming: still in the left hand, but parallel to the right gun (updated while aiming,
+                // as the left hand moves relative to it); back to the grip once the aim ends.
+                if aiming && self.mirror_grip {
+                    let par = held_info.and_then(|(rh_obj, _)| parallel_to_right_gun(me, rh_obj));
+                    if let (Some(par_rot), Ok(ped_h)) = (par, ped_ent.handle()) {
+                        self.natives.attach_to_bone(prop.handle, ped_h, bone_idx, pos, par_rot);
+                        if !prop.aim_attached {
+                            prop.aim_attached = true;
+                            self.offhand_prop = Some(prop);
                         }
+                        return;
                     }
-                } else if self.reattach_needed {
+                }
+                if prop.aim_attached {
+                    prop.aim_attached = false;
+                    self.reattach_needed = true;
+                    self.offhand_prop = Some(prop);
+                }
+                if self.reattach_needed || measured != prop.grip_measured {
                     if let Ok(ped_h) = ped_ent.handle() {
                         self.reattach_needed = false;
                         self.natives.set_entity_collision(prop.handle, false);
-                        self.natives.attach_to_bone(
-                            prop.handle,
-                            ped_h,
-                            bone_idx,
-                            self.attach_pos(Some(active_weapon)),
-                            self.static_attach_rot(),
+                        self.natives.attach_to_bone(prop.handle, ped_h, bone_idx, pos, rot);
+                        prop.grip_measured = measured;
+                        self.offhand_prop = Some(prop);
+                        viper::log!(
+                            "dual-wield: re-attached off-hand gun (measured grip={measured}) pos=({:.3},{:.3},{:.3}) rot=({:.1},{:.1},{:.1}) deg",
+                            pos.x, pos.y, pos.z, rot.x.to_degrees(), rot.y.to_degrees(), rot.z.to_degrees()
                         );
                     }
                 }
@@ -1008,12 +1153,7 @@ impl State {
             return;
         };
 
-        let (init_pos, init_rot) = if self.aim_tracking {
-            self.compute_dynamic_pose(g, me, src_obj, active_weapon, attack_held, now)
-                .unwrap_or_else(|| (self.attach_pos(Some(active_weapon)), self.static_attach_rot()))
-        } else {
-            (self.attach_pos(Some(active_weapon)), self.static_attach_rot())
-        };
+        let (init_pos, init_rot, measured) = self.grip_pose(active_weapon, held_model);
 
         self.natives.set_entity_collision(obj_h, false);
         if !self.natives.attach_to_bone(obj_h, ped_h, bone_idx, init_pos, init_rot) {
@@ -1037,11 +1177,12 @@ impl State {
             bone_idx,
             textures_synced,
             tex_sync_attempts: if textures_synced { MAX_TEX_SYNC_ATTEMPTS } else { 1 },
+            grip_measured: measured,
+            aim_attached: false,
         });
         viper::log!(
-            "dual-wield: attached off-hand gun model={:#x} to BONE_L_HAND idx={bone_idx} aim_tracking={} tex_synced={textures_synced}",
-            desired_model,
-            self.aim_tracking
+            "dual-wield: attached off-hand gun model={:#x} to BONE_L_HAND idx={bone_idx} measured_grip={measured} tex_synced={textures_synced}",
+            desired_model
         );
     }
 
@@ -1062,7 +1203,10 @@ impl State {
             self.last_attack_input_ms = now;
         }
 
-        self.sync_offhand_prop(g, &me, attack_held, now);
+        let recent_shot =
+            self.last_offhand_shot_ms != 0 && now.saturating_sub(self.last_offhand_shot_ms) < AIM_HOLD_AFTER_SHOT_MS;
+        let aiming = g.is_aiming() || attack_held || recent_shot;
+        self.sync_offhand_prop(g, &me, aiming);
 
         let fired_ms = me.last_fired_ms().unwrap_or(0);
         if !self.primed {
@@ -1202,8 +1346,8 @@ impl DualWieldMenu {
                 .description("Hold and fire a second weapon in your left hand whenever you shoot"),
             Row::toggle("Show Off-Hand Gun", st.show_prop)
                 .description("Visibly attach the second weapon model to your left hand"),
-            Row::toggle("Dynamic Aim Tracking", st.aim_tracking)
-                .description("Align the off-hand gun with your crosshair & recoil when shooting, and mirror your carry stance when idle"),
+            Row::toggle("Mirror Right-Hand Grip", st.mirror_grip)
+                .description("Hold the off-hand gun the way your right hand holds its gun (off: use the grip profile)"),
             Row::toggle("Mirror Held Weapon (Akimbo)", st.mirror_held)
                 .description("Automatically dual-wield a copy of whatever weapon you are holding"),
             Row::submenu("Choose Second Weapon")
@@ -1364,16 +1508,15 @@ impl MenuHandler for DualWieldMenu {
             } => {
                 {
                     let mut st = self.state.borrow_mut();
-                    st.aim_tracking = on;
-                    st.smoothed_barrel = None;
-                    st.smoothed_up = None;
+                    st.mirror_grip = on;
+                    st.grip_sample = None;
                     st.reattach_needed = true;
                 }
-                let _ = g.store().set("dual_wield.aim_tracking", on);
+                let _ = g.store().set("dual_wield.mirror_grip", on);
                 let _ = g.notify(if on {
-                    "Dynamic Aim Tracking: ON"
+                    "Mirror Right-Hand Grip: ON"
                 } else {
-                    "Dynamic Aim Tracking: OFF (static grip)"
+                    "Mirror Right-Hand Grip: OFF (grip profile)"
                 });
             }
             Event::Toggled {
@@ -1536,7 +1679,7 @@ fn register(m: &mut Mod) {
             let mut st = s_start.borrow_mut();
             st.enabled = g.store().get_bool("dual_wield.enabled").unwrap_or(false);
             st.show_prop = g.store().get_bool("dual_wield.show_prop").unwrap_or(true);
-            st.aim_tracking = g.store().get_bool("dual_wield.aim_tracking").unwrap_or(true);
+            st.mirror_grip = g.store().get_bool("dual_wield.mirror_grip").unwrap_or(true);
             st.mirror_held = g.store().get_bool("dual_wield.mirror_held").unwrap_or(true);
             if let Some(h) = g.store().get_i64("dual_wield.second_hash") {
                 if h > 0 {

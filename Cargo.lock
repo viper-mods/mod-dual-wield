@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "viper-dual-wield"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "viper",
  "viper-rt",
