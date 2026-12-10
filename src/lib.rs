@@ -44,7 +44,7 @@ use viper_rt::sys;
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.2.3";
+const MOD_VERSION: &str = "0.2.4";
 
 const CTRL_ATTACK2: Control = Control::named("INPUT_ATTACK2");
 const CTRL_VEH_ATTACK: Control = Control::named("INPUT_VEH_ATTACK");
