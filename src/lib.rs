@@ -1,0 +1,1614 @@
+//! Dual Wield (`viper_dual_wield` v0.2.2): Visibly hold & shoot 2 guns at once in GTA VI!
+//!
+//! Spawns a real off-hand weapon prop attached to the player's left hand (`BONE_L_HAND`,
+//! `0xA49B_BD43`) via GTA VI's `ATTACH_ENTITY_TO_ENTITY` (`0x54F8_6920_9464_42C7`) with
+//! collision disabled (`SET_ENTITY_COLLISION`, `0xF6BA_C473_0990_7DF6`), automatically
+//! matching the weapon in your right hand (or a custom chosen weapon) and cleaning up whenever
+//! you holster, switch weapons, enter a vehicle, swap characters, enter a cutscene, die, or
+//! disable/unload the mod.
+//!
+//! v0.2.2 polish:
+//! - Mirrors per-instance RAGE9 shader texture views from the live right-hand weapon `CObject`
+//!   onto the spawned off-hand weapon prop so textures/finishes match.
+//! - Dynamically aligns the off-hand gun's orientation in `BONE_L_HAND` space every tick:
+//!   aims the barrel straight at your crosshair (with recoil kick on every shot) while aiming
+//!   or shooting, and mirrors your right-hand weapon's carry stance across your body while idle.
+//! - Adds weapon-class grip profiles (`Auto`, `Pistol`, `SMG`, `Rifle`), improved static
+//!   left-hand mirror compensation, and per-class muzzle tip offsets.
+
+#![no_std]
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::cell::RefCell;
+
+use viper::controls::{self, Control};
+use viper::facial::{quat_normalize, quat_rotate_vec3, SkeletonBufferView};
+use viper::menu::{Event, Menu, MenuHandler, Page, Row};
+use viper::native_mesh::{
+    self, ped_skeleton, skeleton_bone_index,
+};
+use viper::weapons;
+use viper::{DeathState, Flow, Game, Mod, Model, Ped, Result, Vec3, Weapon, WeaponModel};
+use viper_rt::command::{self as raw, Args, Handle};
+use viper_rt::engine::{self, Pool};
+use viper_rt::layout::game as g_layout;
+use viper_rt::link::game_addr;
+use viper_rt::math::{self, Rotation};
+use viper_rt::sys;
+
+viper::register!(register);
+
+const MOD_VERSION: &str = "0.2.2";
+
+const CTRL_ATTACK2: Control = Control::named("INPUT_ATTACK2");
+const CTRL_VEH_ATTACK: Control = Control::named("INPUT_VEH_ATTACK");
+const CTRL_VEH_ATTACK2: Control = Control::named("INPUT_VEH_ATTACK2");
+const CTRL_VEH_PASSENGER_ATTACK: Control = Control::named("INPUT_VEH_PASSENGER_ATTACK");
+const CTRL_VEH_GUN_TRIGGER: Control = Control::named("INPUT_VEH_GUN_TRIGGER");
+
+// Grace window (ms) after the last observed fire-trigger press so brief semi-auto taps still fire
+// their paired off-hand shot, and minimum interval (ms) to suppress any async `last_fired_ms` echo
+// produced by our own `SHOOT_SINGLE_BULLET_BETWEEN_COORDS` call.
+const ATTACK_GRACE_MS: u64 = 180;
+const MIN_OFFHAND_INTERVAL_MS: u64 = 65;
+
+// Recoil kick & post-shot aim-hold durations (ms).
+const RECOIL_DURATION_MS: u64 = 110;
+const POST_SHOT_AIM_HOLD_MS: u64 = 350;
+
+// Maximum ticks to wait for a newly spawned off-hand CObject's drawable/shader group to initialize.
+const MAX_TEX_SYNC_ATTEMPTS: u8 = 12;
+
+// GTA VI native hashes verified in game_scarlett_master.exe (build 1.0.2.1; resolved dynamically at runtime).
+const HASH_SHOOT_IGNORE_ENTITY: u64 = 0xF485_D074_1C58_8BD1;
+const HASH_SHOOT_BASIC: u64 = 0x389F_90D3_7989_AB34;
+const HASH_ATTACH_ENTITY_TO_ENTITY: u64 = 0x54F8_6920_9464_42C7;
+const HASH_DETACH_ENTITY: u64 = 0x4071_352C_9B32_1629;
+const HASH_SET_ENTITY_COLLISION: u64 = 0xF6BA_C473_0990_7DF6;
+
+// Verified EquipComponent lookup (`EquipComponent* (u32 entityId)`) in game_scarlett_master.exe 1.0.2.1.
+const EQUIP_COMPONENT_RVA: u32 = 0x050E_1520;
+const EQUIP_COMPONENT_SIG: [u8; 16] = [
+    0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D,
+    0x00, 0x00, 0x06, 0x00, 0x75, 0x3A, 0x81, 0xE1,
+];
+const C25_CURRENT_RIGHT: usize = 0x88;
+
+const PAGE_MAIN: u32 = 0;
+const PAGE_CATEGORIES: u32 = 1;
+const PAGE_WEAPONS: u32 = 2;
+const PAGE_ALIGN: u32 = 3;
+
+const ROW_ENABLE: usize = 0;
+const ROW_SHOW_PROP: usize = 1;
+const ROW_AIM_TRACKING: usize = 2;
+const ROW_MIRROR: usize = 3;
+const ROW_PICK_WEAPON: usize = 4;
+const ROW_DAMAGE: usize = 5;
+const ROW_ALIGN: usize = 6;
+const ROW_GIVE_SECOND: usize = 7;
+
+const ROW_ALIGN_PROFILE: usize = 0;
+const ROW_ALIGN_X: usize = 1;
+const ROW_ALIGN_Y: usize = 2;
+const ROW_ALIGN_Z: usize = 3;
+const ROW_ALIGN_PITCH: usize = 4;
+const ROW_ALIGN_ROLL: usize = 5;
+const ROW_ALIGN_YAW: usize = 6;
+const ROW_ALIGN_FLIP: usize = 7;
+const ROW_ALIGN_RESET: usize = 8;
+
+const DAMAGE_PRESETS: &[i32] = &[35, 50, 100, 200, 500];
+
+// Grip profiles for left-hand palm offset (centimetres in SKEL_L_Hand local space).
+// Profile 0 = Auto (picks Pistol / SMG / Rifle offset based on active weapon group).
+const GRIP_PROFILE_LABELS: &[&str] = &["Auto (by weapon)", "Pistol", "SMG", "Rifle"];
+const GRIP_PISTOL_POS_CM: [i32; 3] = [9, 3, -1];
+const GRIP_SMG_POS_CM: [i32; 3] = [11, 4, -2];
+const GRIP_RIFLE_POS_CM: [i32; 3] = [14, 5, -1];
+
+// User fine-tune defaults (zero delta in dynamic aim mode; in static bone-locked mode a 180-deg
+// roll compensation accounts for SKEL_L_Hand's mirrored local axes relative to SKEL_R_Hand).
+const DEFAULT_POS_CM: [i32; 3] = GRIP_PISTOL_POS_CM;
+const DEFAULT_ROT_DEG: [i32; 3] = [0, 0, 0];
+const STATIC_L_HAND_ROLL_COMP_DEG: i32 = 180;
+
+const POS_X_STEPS_CM: &[i32] = &[5, 7, 9, 11, 13, 14, 15, 17, 19, 0, 3];
+const POS_Y_STEPS_CM: &[i32] = &[-6, -4, -2, 0, 1, 2, 3, 4, 5, 6, 8];
+const POS_Z_STEPS_CM: &[i32] = &[-8, -6, -4, -2, -1, 0, 2, 4, 6];
+const ROT_STEP_DEG: i32 = 15;
+
+fn plausible(p: usize) -> bool {
+    p >= 0x10000 && p < 0x0000_8000_0000_0000 && (p & 7) == 0
+}
+
+fn readable(addr: usize, len: usize) -> bool {
+    if !plausible(addr) || len == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let Some(r) = sys::query(addr) else {
+        return false;
+    };
+    r.readable() && end <= r.base.saturating_add(r.size)
+}
+
+fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3::new(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    )
+}
+
+fn normalize(v: Vec3) -> Option<Vec3> {
+    let len = v.length();
+    (len.is_finite() && len > 1e-5).then(|| v * (1.0 / len))
+}
+
+fn lerp_dir(prev: Option<Vec3>, target: Vec3, alpha: f32) -> Vec3 {
+    let Some(p) = prev else {
+        return target;
+    };
+    let blended = p * (1.0 - alpha) + target * alpha;
+    normalize(blended).unwrap_or(target)
+}
+
+fn apply_basis(b: [Vec3; 3], v: Vec3) -> Vec3 {
+    b[0] * v.x + b[1] * v.y + b[2] * v.z
+}
+
+fn control_active(g: &Game<'_>, c: Control) -> bool {
+    controls::pressed(g, c) || controls::just_pressed(g, c) || controls::value(g, c) > 0.15
+}
+
+fn is_fire_control_active(g: &Game<'_>, in_vehicle: bool) -> bool {
+    if control_active(g, controls::ATTACK) || control_active(g, CTRL_ATTACK2) {
+        return true;
+    }
+    if in_vehicle {
+        return control_active(g, CTRL_VEH_ATTACK)
+            || control_active(g, CTRL_VEH_ATTACK2)
+            || control_active(g, CTRL_VEH_PASSENGER_ATTACK)
+            || control_active(g, CTRL_VEH_GUN_TRIGGER);
+    }
+    false
+}
+
+fn verify_equip_component() -> Option<usize> {
+    let addr = game_addr(EQUIP_COMPONENT_RVA);
+    if !readable(addr, EQUIP_COMPONENT_SIG.len()) {
+        return None;
+    }
+    // SAFETY: verified committed and readable via VirtualQuery.
+    let bytes: [u8; 16] = unsafe { engine::rd(addr) };
+    (bytes == EQUIP_COMPONENT_SIG).then_some(addr)
+}
+
+/// Reads the live right-hand weapon `(CObject*, model_hash)` currently held by `ped`.
+fn hand_object_info(equip_comp_fn: usize, ped_ptr: usize) -> Option<(usize, u64)> {
+    if equip_comp_fn == 0 || !plausible(ped_ptr) {
+        return None;
+    }
+    // SAFETY: `equip_comp_fn` prologue verified; `ped_ptr` is a live CPed; all pointers checked with `plausible`.
+    unsafe {
+        let c25_of: extern "C" fn(u32) -> usize = core::mem::transmute(equip_comp_fn);
+        let ent_id = engine::rd::<u32>(ped_ptr + g_layout::entity::ID);
+        let c25 = c25_of(ent_id);
+        let rec = if plausible(c25) {
+            engine::rd::<usize>(c25 + C25_CURRENT_RIGHT)
+        } else {
+            0
+        };
+        if !plausible(rec) {
+            return None;
+        }
+        let h = engine::rd::<u32>(rec + 0x18);
+        let pool = engine::rd::<usize>(game_addr(g_layout::OBJECT_POOL));
+        if (h & 0x1FFFF) == 0x1FFFF || !plausible(pool) {
+            return None;
+        }
+        let idx = (h & 0x1FFFF) as usize;
+        let flags_arr = engine::rd::<usize>(pool + 40);
+        if !plausible(flags_arr) {
+            return None;
+        }
+        let flags = engine::rd::<u32>(flags_arr + 4 * idx);
+        if (engine::rd::<u32>(pool + 48) & !flags) != 0 || (flags & 0x7FE_0000) != (h & 0xFFFE_0000)
+        {
+            return None;
+        }
+        let base = engine::rd::<usize>(pool);
+        let stride = engine::rd::<u32>(pool + 8) as usize;
+        if !plausible(base) || stride == 0 {
+            return None;
+        }
+        let obj = base + stride * idx;
+        if !plausible(obj) {
+            return None;
+        }
+        let m = engine::model_of(obj);
+        (m != 0).then_some((obj, m))
+    }
+}
+
+/// Safely resolves an entity's `(CDrawHandler*, rmcDrawable*, grmShaderGroup*)`.
+fn object_drawable_sg(obj_ptr: usize) -> Option<(usize, usize, usize)> {
+    use g_layout::native_mesh as nm;
+    if !readable(obj_ptr + g_layout::ENTITY_DRAWABLE, 8) {
+        return None;
+    }
+    // SAFETY: readability verified above.
+    let dh = unsafe { engine::rd::<usize>(obj_ptr + g_layout::ENTITY_DRAWABLE) };
+    if !readable(dh + nm::DH_DRAWABLE, 8) {
+        return None;
+    }
+    // SAFETY: readability verified above.
+    let drw = unsafe { engine::rd::<usize>(dh + nm::DH_DRAWABLE) };
+    if !readable(drw + nm::DRAWABLE_SHADER_GROUP, 8) {
+        return None;
+    }
+    // SAFETY: readability verified above.
+    let sg = unsafe { engine::rd::<usize>(drw + nm::DRAWABLE_SHADER_GROUP) };
+    if !readable(sg + nm::SG_COUNT, 2) || !readable(sg + nm::SG_SHADERS, 8) {
+        return None;
+    }
+    Some((dh, drw, sg))
+}
+
+/// Mirrors per-instance shader texture views from `src_obj` (live right-hand weapon) onto
+/// `dst_obj` (spawned off-hand weapon) when both share the same model hash and have distinct
+/// `grmShaderGroup` instances. Returns `Some(copied_slots)` once both drawables are ready,
+/// or `None` if a drawable is still initializing.
+fn mirror_weapon_textures(src_obj: usize, dst_obj: usize) -> Option<usize> {
+    use g_layout::native_mesh as nm;
+    if !plausible(src_obj) || !plausible(dst_obj) || src_obj == dst_obj {
+        return Some(0);
+    }
+    // SAFETY: caller verified live `CObject` pointers.
+    let (src_model, dst_model) = unsafe { (engine::model_of(src_obj), engine::model_of(dst_obj)) };
+    if src_model == 0 || src_model != dst_model {
+        return Some(0);
+    }
+
+    let (src_dh, src_drw, src_sg) = object_drawable_sg(src_obj)?;
+    let (dst_dh, dst_drw, dst_sg) = object_drawable_sg(dst_obj)?;
+
+    // Already sharing the exact same shader group instance (no per-instance texture divergence).
+    if src_sg == dst_sg {
+        viper::log!(
+            "dual-wield: texture sync shared sg={src_sg:#x} (src_dh={src_dh:#x} dst_dh={dst_dh:#x} drw={src_drw:#x}/{dst_drw:#x})"
+        );
+        return Some(0);
+    }
+
+    // SAFETY: `object_drawable_sg` verified `SG_SHADERS` and `SG_COUNT` are readable.
+    let (src_arr, src_cnt, dst_arr, dst_cnt) = unsafe {
+        (
+            engine::rd::<usize>(src_sg + nm::SG_SHADERS),
+            engine::rd::<u16>(src_sg + nm::SG_COUNT) as usize,
+            engine::rd::<usize>(dst_sg + nm::SG_SHADERS),
+            engine::rd::<u16>(dst_sg + nm::SG_COUNT) as usize,
+        )
+    };
+    let count = src_cnt.min(dst_cnt).min(64);
+    if count == 0 || !readable(src_arr, count * 8) || !readable(dst_arr, count * 8) {
+        return Some(0);
+    }
+
+    let mut copied = 0usize;
+    for si in 0..count {
+        // SAFETY: shader arrays verified readable for `count * 8` bytes.
+        let (src_sh, dst_sh) = unsafe {
+            (
+                engine::rd::<usize>(src_arr + si * 8),
+                engine::rd::<usize>(dst_arr + si * 8),
+            )
+        };
+        if !readable(src_sh, nm::SHADER_DATA + 8) || !readable(dst_sh, nm::SHADER_DATA + 8) {
+            continue;
+        }
+        // SAFETY: shader headers verified readable.
+        let (src_tpl, dst_tpl, src_data, dst_data) = unsafe {
+            (
+                engine::rd::<usize>(src_sh + nm::SHADER_TEMPLATE),
+                engine::rd::<usize>(dst_sh + nm::SHADER_TEMPLATE),
+                engine::rd::<usize>(src_sh + nm::SHADER_DATA),
+                engine::rd::<usize>(dst_sh + nm::SHADER_DATA),
+            )
+        };
+        if src_tpl != dst_tpl
+            || !readable(src_tpl, 8)
+            || !readable(src_data, 0x20)
+            || !readable(dst_data, 0x20)
+        {
+            continue;
+        }
+        // SAFETY: `src_tpl` verified readable.
+        let eff = unsafe { engine::rd::<usize>(src_tpl) };
+        if !readable(eff, nm::EFFECT_LOCALS + 8) {
+            continue;
+        }
+        // SAFETY: `eff` verified readable.
+        let (lcnt, locals) = unsafe {
+            (
+                (engine::rd::<u8>(eff + nm::EFFECT_LOCAL_COUNT) as usize).min(64),
+                engine::rd::<usize>(eff + nm::EFFECT_LOCALS),
+            )
+        };
+        if lcnt == 0 || !readable(locals, lcnt * 16) {
+            continue;
+        }
+        for li in 0..lcnt {
+            let lp = locals + li * 16;
+            // SAFETY: `locals` verified readable for `lcnt * 16` bytes.
+            let (slot, var_type) = unsafe {
+                (
+                    engine::rd::<u16>(lp + 8),
+                    engine::rd::<u8>(lp + 12),
+                )
+            };
+            // `var_type == 0` is `VAR_TYPE_TEXTURE`.
+            if var_type != 0 {
+                continue;
+            }
+            let src_view = native_mesh::instance_get_texture_view(src_data, slot);
+            let dst_view = native_mesh::instance_get_texture_view(dst_data, slot);
+            if plausible(src_view) && src_view != dst_view {
+                native_mesh::shader_set_texture_by_slot(dst_sh, slot, 0, src_view, 0);
+                copied += 1;
+            }
+        }
+    }
+
+    viper::log!(
+        "dual-wield: mirrored {copied} texture slot(s) across {count} shader(s) (src_sg={src_sg:#x} -> dst_sg={dst_sg:#x})"
+    );
+    Some(copied)
+}
+
+/// Computes the world-space `(position, [bx, by, bz] orthonormal basis)` of the ped's left hand
+/// bone (`BONE_L_HAND`), if available.
+fn left_hand_world_frame(me: &Ped<'_>) -> Option<(Vec3, [Vec3; 3])> {
+    let skel = ped_skeleton(me);
+    if !plausible(skel) {
+        return None;
+    }
+    let idx = skeleton_bone_index(skel, g_layout::native_mesh::BONE_L_HAND)? as usize;
+    // SAFETY: `skel` is a live `crSkeleton` returned by `ped_skeleton(me)` and verified plausible.
+    let view = unsafe { SkeletonBufferView::from_skeleton(skel)? };
+    let obj = view.read_object(view.bone_to_slot(idx)?)?;
+    if !obj.trans[0].is_finite() || !obj.trans[1].is_finite() || !obj.trans[2].is_finite() {
+        return None;
+    }
+    let ped_pos = me.position().ok()?;
+    let [ped_right, ped_fwd, ped_up] = me.basis().ok()?;
+    let pos = ped_pos + ped_right * obj.trans[0] + ped_fwd * obj.trans[1] + ped_up * obj.trans[2];
+
+    let q = quat_normalize(obj.rot);
+    let to_world = |d: [f32; 3]| ped_right * d[0] + ped_fwd * d[1] + ped_up * d[2];
+    let bx = normalize(to_world(quat_rotate_vec3(q, [1.0, 0.0, 0.0])))?;
+    let by = normalize(to_world(quat_rotate_vec3(q, [0.0, 1.0, 0.0])))?;
+    let bz = normalize(to_world(quat_rotate_vec3(q, [0.0, 0.0, 1.0])))?;
+    Some((pos, [bx, by, bz]))
+}
+
+/// Computes the world-space position of the ped's left hand bone (`BONE_L_HAND`), if available.
+fn left_hand_world_pos(me: &Ped<'_>) -> Option<Vec3> {
+    left_hand_world_frame(me).map(|(pos, _)| pos)
+}
+
+struct Natives {
+    resolved: bool,
+    shoot_ignore: Option<usize>,
+    shoot_basic: Option<usize>,
+    attach_entity: Option<usize>,
+    detach_entity: Option<usize>,
+    set_collision: Option<usize>,
+    equip_comp_fn: usize,
+}
+
+impl Natives {
+    const fn new() -> Self {
+        Self {
+            resolved: false,
+            shoot_ignore: None,
+            shoot_basic: None,
+            attach_entity: None,
+            detach_entity: None,
+            set_collision: None,
+            equip_comp_fn: 0,
+        }
+    }
+
+    fn ensure(&mut self) {
+        if self.resolved {
+            return;
+        }
+        self.resolved = true;
+        // SAFETY: runs inside VIper's game hook on a verified patched image.
+        let idx = unsafe { raw::index_running_game() };
+        let find = |hash: u64| {
+            idx.binary_search_by_key(&hash, |e| e.0)
+                .ok()
+                .map(|i| game_addr(idx[i].1))
+        };
+        self.shoot_ignore = find(HASH_SHOOT_IGNORE_ENTITY);
+        self.shoot_basic = find(HASH_SHOOT_BASIC);
+        self.attach_entity = find(HASH_ATTACH_ENTITY_TO_ENTITY);
+        self.detach_entity = find(HASH_DETACH_ENTITY);
+        self.set_collision = find(HASH_SET_ENTITY_COLLISION);
+        self.equip_comp_fn = verify_equip_component().unwrap_or(0);
+        viper::log!(
+            "dual-wield v{MOD_VERSION}: resolved shoot_ignore={} shoot_basic={} attach={} detach={} collision={} equip_comp={}",
+            self.shoot_ignore.is_some(),
+            self.shoot_basic.is_some(),
+            self.attach_entity.is_some(),
+            self.detach_entity.is_some(),
+            self.set_collision.is_some(),
+            self.equip_comp_fn != 0
+        );
+    }
+
+    fn shoot_bullet(
+        &mut self,
+        from: Vec3,
+        to: Vec3,
+        damage: i32,
+        weapon_hash: u32,
+        owner: Handle,
+        ignore: Handle,
+    ) -> bool {
+        self.ensure();
+        if let Some(handler) = self.shoot_ignore {
+            let mut a = Args::new();
+            // MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY (16 slots, 0 ret):
+            // (vec0:2, vec1:2, damage:1, p7:1, weaponHash:1, ownerPed:2,
+            //  isAudible:1, speed:1, isInvisible:1, ignoreEntity:2, targetEntity:2)
+            a.vec3(from)
+                .vec3(to)
+                .i32(damage)
+                .bool(true)
+                .u32(weapon_hash)
+                .handle(owner)
+                .bool(true)
+                .f32(-1.0)
+                .bool(false)
+                .handle(ignore)
+                .handle(Handle::NONE);
+            // SAFETY: handler resolved by hash from running game; signature matches 16-slot layout.
+            unsafe { raw::invoke(handler, &a, 0) };
+            return true;
+        }
+        if let Some(handler) = self.shoot_basic {
+            let mut a = Args::new();
+            // MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS (12 slots, 0 ret):
+            // (vec0:2, vec1:2, damage:1, p7:1, weaponHash:1, ownerPed:2,
+            //  isAudible:1, speed:1, isInvisible:1)
+            a.vec3(from)
+                .vec3(to)
+                .i32(damage)
+                .bool(true)
+                .u32(weapon_hash)
+                .handle(owner)
+                .bool(true)
+                .f32(-1.0)
+                .bool(false);
+            // SAFETY: handler resolved by hash from running game; signature matches 12-slot layout.
+            unsafe { raw::invoke(handler, &a, 0) };
+            return true;
+        }
+        false
+    }
+
+    fn set_entity_collision(&mut self, ent: Handle, enabled: bool) {
+        self.ensure();
+        if let Some(handler) = self.set_collision {
+            let mut a = Args::new();
+            a.handle(ent).bool(enabled).bool(false).bool(false);
+            // SAFETY: verified SET_ENTITY_COLLISION (0xF6BA_C473_0990_7DF6) handler.
+            unsafe { raw::invoke(handler, &a, 0) };
+        }
+    }
+
+    fn attach_to_bone(
+        &mut self,
+        entity: Handle,
+        target: Handle,
+        bone_idx: i32,
+        pos_offset: Vec3,
+        rot_deg: Vec3,
+    ) -> bool {
+        self.ensure();
+        let Some(handler) = self.attach_entity else {
+            return false;
+        };
+        let mut a = Args::new();
+        // ENTITY::ATTACH_ENTITY_TO_ENTITY (14 slots, 0 ret; verified at 0x143c05b90):
+        // (entity1:2, entity2:2, boneIndex:1, pos:2, rotDeg:2,
+        //  useSoftPinning:1, collision:1, isPed:1, fixedRot:1, rotationOrder:1)
+        a.handle(entity)
+            .handle(target)
+            .i32(bone_idx)
+            .vec3(pos_offset)
+            .vec3(rot_deg)
+            .bool(false) // useSoftPinning = false
+            .bool(false) // collision = false
+            .bool(false) // isPed = false
+            .bool(true)  // fixedRot = true
+            .i32(2);     // rotationOrder = 2 (YXZ / ZXY intrinsic)
+        // SAFETY: verified ATTACH_ENTITY_TO_ENTITY (0x54F8_6920_9464_42C7) 14-slot layout.
+        unsafe { raw::invoke(handler, &a, 0) };
+        true
+    }
+
+    fn detach_entity(&mut self, ent: Handle) {
+        self.ensure();
+        if let Some(handler) = self.detach_entity {
+            let mut a = Args::new();
+            a.handle(ent).bool(false).bool(false);
+            // SAFETY: verified DETACH_ENTITY (0x4071_352C_9B32_1629) handler.
+            unsafe { raw::invoke(handler, &a, 0) };
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OffhandProp {
+    ptr: usize,
+    slot: u32,
+    handle: Handle,
+    model_hash: u64,
+    ped_ptr: usize,
+    ped_slot: u32,
+    bone_idx: i32,
+    textures_synced: bool,
+    tex_sync_attempts: u8,
+}
+
+impl OffhandProp {
+    fn is_alive(&self) -> bool {
+        Pool::Objects.slot_of(self.ptr) == Some(self.slot)
+    }
+}
+
+struct State {
+    enabled: bool,
+    show_prop: bool,
+    aim_tracking: bool,
+    mirror_held: bool,
+    second_weapon: Option<Weapon>,
+    damage_idx: usize,
+    grip_profile: usize,
+    pos_cm: [i32; 3],
+    rot_deg: [i32; 3],
+    reattach_needed: bool,
+    menu_open: bool,
+    last_fired_ms: u32,
+    last_offhand_shot_ms: u64,
+    last_attack_input_ms: u64,
+    primed: bool,
+    smoothed_barrel: Option<Vec3>,
+    smoothed_up: Option<Vec3>,
+    offhand_prop: Option<OffhandProp>,
+    weapon_model_cache: BTreeMap<u32, u64>,
+    natives: Natives,
+    catalog: Vec<WeaponModel>,
+    open_groups: Vec<String>,
+    open_weapons: Vec<WeaponModel>,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            enabled: false,
+            show_prop: true,
+            aim_tracking: true,
+            mirror_held: true,
+            second_weapon: None,
+            damage_idx: 1, // 50
+            grip_profile: 0, // Auto (by weapon)
+            pos_cm: DEFAULT_POS_CM,
+            rot_deg: DEFAULT_ROT_DEG,
+            reattach_needed: false,
+            menu_open: false,
+            last_fired_ms: 0,
+            last_offhand_shot_ms: 0,
+            last_attack_input_ms: 0,
+            primed: false,
+            smoothed_barrel: None,
+            smoothed_up: None,
+            offhand_prop: None,
+            weapon_model_cache: BTreeMap::new(),
+            natives: Natives::new(),
+            catalog: Vec::new(),
+            open_groups: Vec::new(),
+            open_weapons: Vec::new(),
+        }
+    }
+
+    fn ensure_catalog(&mut self, g: &Game<'_>) {
+        if self.catalog.is_empty() {
+            self.catalog = g.weapons();
+        }
+    }
+
+    fn group_of(w: &WeaponModel) -> &str {
+        if w.group.is_empty() {
+            "Other"
+        } else {
+            &w.group
+        }
+    }
+
+    fn weapon_group(&self, w: Weapon) -> &str {
+        self.catalog
+            .iter()
+            .find(|m| m.weapon == w)
+            .map(Self::group_of)
+            .unwrap_or("Other")
+    }
+
+    fn is_dual_wieldable_firearm(&self, w: Weapon) -> bool {
+        if w == weapons::UNARMED || w == weapons::HANDS {
+            return false;
+        }
+        if let Some(m) = self.catalog.iter().find(|m| m.weapon == w) {
+            !matches!(m.group.as_str(), "Melee" | "Thrown")
+        } else {
+            true
+        }
+    }
+
+    fn label_for(&self, w: Weapon) -> String {
+        self.catalog
+            .iter()
+            .find(|m| m.weapon == w)
+            .map(|m| m.label())
+            .unwrap_or_else(|| format!("{:#010x}", w.hash()))
+    }
+
+    fn damage(&self) -> i32 {
+        DAMAGE_PRESETS[self.damage_idx % DAMAGE_PRESETS.len()]
+    }
+
+    fn grip_profile_label(&self) -> &'static str {
+        GRIP_PROFILE_LABELS[self.grip_profile % GRIP_PROFILE_LABELS.len()]
+    }
+
+    fn auto_pos_cm_for_group(group: &str) -> [i32; 3] {
+        match group {
+            "Pistol" | "Pistols" | "Handgun" | "Handguns" | "Stun" => GRIP_PISTOL_POS_CM,
+            "SMG" | "SMGs" | "Machine Pistol" | "Submachine Gun" => GRIP_SMG_POS_CM,
+            _ => GRIP_RIFLE_POS_CM,
+        }
+    }
+
+    fn muzzle_length_for_group(group: &str) -> f32 {
+        match group {
+            "Pistol" | "Pistols" | "Handgun" | "Handguns" | "Stun" => 0.22,
+            "SMG" | "SMGs" | "Machine Pistol" | "Submachine Gun" => 0.32,
+            _ => 0.46,
+        }
+    }
+
+    fn effective_pos_cm(&self, active_weapon: Option<Weapon>) -> [i32; 3] {
+        match self.grip_profile % GRIP_PROFILE_LABELS.len() {
+            0 => {
+                // Auto profile uses weapon-class base + user delta relative to Pistol default.
+                let base = active_weapon
+                    .map(|w| Self::auto_pos_cm_for_group(self.weapon_group(w)))
+                    .unwrap_or(GRIP_PISTOL_POS_CM);
+                [
+                    base[0] + (self.pos_cm[0] - DEFAULT_POS_CM[0]),
+                    base[1] + (self.pos_cm[1] - DEFAULT_POS_CM[1]),
+                    base[2] + (self.pos_cm[2] - DEFAULT_POS_CM[2]),
+                ]
+            }
+            _ => self.pos_cm,
+        }
+    }
+
+    fn attach_pos(&self, active_weapon: Option<Weapon>) -> Vec3 {
+        let cm = self.effective_pos_cm(active_weapon);
+        Vec3::new(cm[0] as f32 * 0.01, cm[1] as f32 * 0.01, cm[2] as f32 * 0.01)
+    }
+
+    fn static_attach_rot(&self) -> Vec3 {
+        Vec3::new(
+            self.rot_deg[0] as f32,
+            wrap_deg(self.rot_deg[1] + STATIC_L_HAND_ROLL_COMP_DEG) as f32,
+            self.rot_deg[2] as f32,
+        )
+    }
+
+    /// Computes `(pos_offset, rot_deg)` in `BONE_L_HAND` local space so the off-hand gun:
+    /// - points straight at the camera crosshair (with recoil kick) when aiming or shooting,
+    /// - mirrors the live right-hand weapon's carry angle across the ped's body when idle,
+    /// - and respects any user fine-tune rotation offsets in weapon-local space.
+    fn compute_dynamic_pose(
+        &mut self,
+        g: &Game<'_>,
+        me: &Ped<'_>,
+        src_obj: Option<usize>,
+        active_weapon: Weapon,
+        attack_held: bool,
+        now: u64,
+    ) -> Option<(Vec3, Vec3)> {
+        let (_, [bx_w, by_w, bz_w]) = left_hand_world_frame(me)?;
+        let [ped_right, ped_fwd, ped_up] = me.basis().ok()?;
+        let cam = g.gameplay_camera();
+        let [_cam_right, cam_fwd, cam_up] = math::basis_of(cam.rotation);
+
+        let since_shot = now.saturating_sub(self.last_offhand_shot_ms);
+        let aiming_or_firing =
+            g.is_aiming() || attack_held || (self.last_offhand_shot_ms != 0 && since_shot < POST_SHOT_AIM_HOLD_MS);
+
+        let recoil_t = if self.last_offhand_shot_ms != 0 && since_shot < RECOIL_DURATION_MS {
+            1.0 - (since_shot as f32 / RECOIL_DURATION_MS as f32)
+        } else {
+            0.0
+        };
+
+        let (target_barrel, target_up) = if aiming_or_firing {
+            let kicked = normalize(cam_fwd + cam_up * (0.13 * recoil_t)).unwrap_or(cam_fwd);
+            (kicked, cam_up)
+        } else if let Some(rh_ptr) = src_obj {
+            // Mirror the live right-hand gun's world basis across the ped's sagittal plane (`ped_right`)
+            // so both guns hang/carry symmetrically.
+            // SAFETY: `rh_ptr` is a verified live CObject from `hand_object_info`.
+            let [rh_x, _rh_y, rh_z] = unsafe { engine::basis(rh_ptr) };
+            let mirror = |v: Vec3| v - ped_right * (2.0 * v.dot(ped_right));
+            let mx = normalize(mirror(rh_x));
+            let mz = normalize(mirror(rh_z));
+            match (mx, mz) {
+                (Some(b), Some(u)) => (b, u),
+                _ => (
+                    normalize(ped_fwd * 0.92 - ped_up * 0.35 + ped_right * 0.12).unwrap_or(ped_fwd),
+                    ped_up,
+                ),
+            }
+        } else {
+            (
+                normalize(ped_fwd * 0.92 - ped_up * 0.35 + ped_right * 0.12).unwrap_or(ped_fwd),
+                ped_up,
+            )
+        };
+
+        let alpha = if aiming_or_firing { 0.48 } else { 0.25 };
+        let barrel = lerp_dir(self.smoothed_barrel, target_barrel, alpha);
+        let up_hint = lerp_dir(self.smoothed_up, target_up, alpha);
+        self.smoothed_barrel = Some(barrel);
+        self.smoothed_up = Some(up_hint);
+
+        // Build right-handed world basis for the weapon: +X = barrel forward, +Z = sights up, +Y = Z x X.
+        let des_x = normalize(barrel)?;
+        let up_proj = up_hint - des_x * up_hint.dot(des_x);
+        let des_z = normalize(up_proj)
+            .or_else(|| normalize(Vec3::UP - des_x * des_x.z))
+            .or_else(|| normalize(ped_up - des_x * ped_up.dot(des_x)))?;
+        let des_y = normalize(cross(des_z, des_x))?;
+
+        // Compose optional user fine-tune rotation in weapon-local space.
+        let [final_x, final_y, final_z] = if self.rot_deg == [0, 0, 0] {
+            [des_x, des_y, des_z]
+        } else {
+            let user_r = Rotation {
+                pitch: (self.rot_deg[0] as f32).to_radians(),
+                roll: (self.rot_deg[1] as f32).to_radians(),
+                yaw: (self.rot_deg[2] as f32).to_radians(),
+            };
+            let [ux, uy, uz] = math::basis_of(user_r);
+            let w_basis = [des_x, des_y, des_z];
+            [
+                apply_basis(w_basis, ux),
+                apply_basis(w_basis, uy),
+                apply_basis(w_basis, uz),
+            ]
+        };
+
+        // Express desired weapon basis in `BONE_L_HAND` local space.
+        let to_bone = |v: Vec3| Vec3::new(v.dot(bx_w), v.dot(by_w), v.dot(bz_w));
+        let loc_x = to_bone(final_x);
+        let loc_y = to_bone(final_y);
+        let loc_z = to_bone(final_z);
+
+        let r = math::rotation_of([loc_x, loc_y, loc_z]);
+        let rot_deg = Vec3::new(
+            r.pitch.to_degrees(),
+            r.roll.to_degrees(),
+            r.yaw.to_degrees(),
+        );
+        if !rot_deg.is_finite() {
+            return None;
+        }
+
+        let mut pos_offset = self.attach_pos(Some(active_weapon));
+        if recoil_t > 0.0 {
+            let recoil_world = cam_fwd * (-0.035 * recoil_t);
+            pos_offset = pos_offset + to_bone(recoil_world);
+        }
+
+        Some((pos_offset, rot_deg))
+    }
+
+    fn by_group(&mut self, g: &Game<'_>) -> BTreeMap<String, Vec<WeaponModel>> {
+        self.ensure_catalog(g);
+        let mut map: BTreeMap<String, Vec<WeaponModel>> = BTreeMap::new();
+        for w in &self.catalog {
+            let grp = Self::group_of(w).to_string();
+            map.entry(grp).or_default().push(w.clone());
+        }
+        map
+    }
+
+    fn despawn_prop(&mut self, g: Option<&Game<'_>>, reason: &str) {
+        self.smoothed_barrel = None;
+        self.smoothed_up = None;
+        let Some(prop) = self.offhand_prop.take() else {
+            return;
+        };
+        if prop.is_alive() {
+            self.natives.detach_entity(prop.handle);
+            let deleted = g
+                .and_then(|game| game.entity_from_handle(prop.handle).ok())
+                .is_some_and(|ent| ent.delete().is_ok());
+            if !deleted && prop.is_alive() {
+                // SAFETY: verified live in Pool::Objects with matching generation slot.
+                unsafe { engine::delete_object(prop.ptr) };
+            }
+            viper::log!(
+                "dual-wield: removed off-hand gun prop model={:#x} ({reason})",
+                prop.model_hash
+            );
+        }
+    }
+
+    fn resolve_desired_model(&mut self, ped_ptr: usize, held: Weapon) -> Option<(Option<usize>, u64)> {
+        let held_info = hand_object_info(self.natives.equip_comp_fn, ped_ptr);
+        if let Some((_, m)) = held_info {
+            self.weapon_model_cache.insert(held.hash(), m);
+        }
+        if self.mirror_held {
+            return held_info.map(|(ptr, m)| (Some(ptr), m));
+        }
+        if let Some(custom) = self.second_weapon {
+            if let Some(&cached) = self.weapon_model_cache.get(&custom.hash()) {
+                let loaded = engine::lookup_model(cached)
+                    .is_some_and(|info| engine::model_loaded(info.id))
+                    || engine::object_model_in_use(cached).is_some();
+                if loaded {
+                    let src = held_info.and_then(|(p, m)| (m == cached).then_some(p));
+                    return Some((src, cached));
+                }
+            }
+        }
+        // Fallback to the currently drawn right-hand model so the left hand always visibly holds a gun.
+        held_info.map(|(ptr, m)| (Some(ptr), m))
+    }
+
+    fn active_offhand_weapon(&self, held: Weapon) -> Weapon {
+        if self.mirror_held {
+            held
+        } else {
+            self.second_weapon
+                .filter(|&w| self.is_dual_wieldable_firearm(w))
+                .unwrap_or(held)
+        }
+    }
+
+    fn sync_offhand_prop(&mut self, g: &Game<'_>, me: &Ped<'_>, attack_held: bool, now: u64) {
+        if !self.enabled || !self.show_prop {
+            self.despawn_prop(Some(g), "disabled");
+            return;
+        }
+        if g.cutscene_active() {
+            self.despawn_prop(Some(g), "cutscene");
+            return;
+        }
+        if me.death_state().ok() != Some(DeathState::Alive) {
+            self.despawn_prop(Some(g), "not_alive");
+            return;
+        }
+        if me.vehicle().ok().flatten().is_some() {
+            self.despawn_prop(Some(g), "in_vehicle");
+            return;
+        }
+        let Some(held) = me.weapon_in_hand().ok().flatten() else {
+            self.despawn_prop(Some(g), "unarmed");
+            return;
+        };
+        self.ensure_catalog(g);
+        if !self.is_dual_wieldable_firearm(held) {
+            self.despawn_prop(Some(g), "non_firearm");
+            return;
+        }
+
+        let ped_ent = me.entity();
+        let ped_ptr = ped_ent.address();
+        let ped_slot = ped_ent.slot();
+        let Some((src_obj, desired_model)) = self.resolve_desired_model(ped_ptr, held) else {
+            self.despawn_prop(Some(g), "holstered");
+            return;
+        };
+
+        let skel = ped_skeleton(me);
+        let Some(bone_idx) = skeleton_bone_index(skel, g_layout::native_mesh::BONE_L_HAND) else {
+            self.despawn_prop(Some(g), "no_left_hand_bone");
+            return;
+        };
+
+        let active_weapon = self.active_offhand_weapon(held);
+
+        // Keep existing prop if alive, attached to the same player ped, and matching the desired model.
+        if let Some(mut prop) = self.offhand_prop {
+            if prop.is_alive()
+                && prop.model_hash == desired_model
+                && prop.ped_ptr == ped_ptr
+                && prop.ped_slot == ped_slot
+                && prop.bone_idx == bone_idx
+            {
+                // Mirror per-instance shader textures once both drawables finish initializing.
+                if !prop.textures_synced && prop.tex_sync_attempts < MAX_TEX_SYNC_ATTEMPTS {
+                    prop.tex_sync_attempts = prop.tex_sync_attempts.saturating_add(1);
+                    if let Some(rh_ptr) = src_obj {
+                        if mirror_weapon_textures(rh_ptr, prop.ptr).is_some() {
+                            prop.textures_synced = true;
+                        }
+                    } else {
+                        prop.textures_synced = true;
+                    }
+                    self.offhand_prop = Some(prop);
+                }
+
+                if self.aim_tracking {
+                    if let Ok(ped_h) = ped_ent.handle() {
+                        if let Some((pos, rot)) =
+                            self.compute_dynamic_pose(g, me, src_obj, active_weapon, attack_held, now)
+                        {
+                            self.reattach_needed = false;
+                            self.natives.attach_to_bone(prop.handle, ped_h, bone_idx, pos, rot);
+                        }
+                    }
+                } else if self.reattach_needed {
+                    if let Ok(ped_h) = ped_ent.handle() {
+                        self.reattach_needed = false;
+                        self.natives.set_entity_collision(prop.handle, false);
+                        self.natives.attach_to_bone(
+                            prop.handle,
+                            ped_h,
+                            bone_idx,
+                            self.attach_pos(Some(active_weapon)),
+                            self.static_attach_rot(),
+                        );
+                    }
+                }
+                return;
+            }
+            self.despawn_prop(Some(g), "weapon_or_ped_changed");
+        }
+
+        let Ok(ped_h) = ped_ent.handle() else { return };
+        let Ok(spawn_pos) = me.position() else { return };
+        let heading = me.heading().unwrap_or(0.0);
+
+        let Ok(obj) = g.spawn_object(Model::from_hash(desired_model), spawn_pos, heading) else {
+            return;
+        };
+        let Ok(obj_h) = obj.handle() else {
+            let _ = obj.delete();
+            return;
+        };
+
+        let (init_pos, init_rot) = if self.aim_tracking {
+            self.compute_dynamic_pose(g, me, src_obj, active_weapon, attack_held, now)
+                .unwrap_or_else(|| (self.attach_pos(Some(active_weapon)), self.static_attach_rot()))
+        } else {
+            (self.attach_pos(Some(active_weapon)), self.static_attach_rot())
+        };
+
+        self.natives.set_entity_collision(obj_h, false);
+        if !self.natives.attach_to_bone(obj_h, ped_h, bone_idx, init_pos, init_rot) {
+            let _ = obj.delete();
+            return;
+        }
+
+        let textures_synced = match src_obj {
+            Some(rh_ptr) => mirror_weapon_textures(rh_ptr, obj.address()).is_some(),
+            None => true,
+        };
+
+        self.reattach_needed = false;
+        self.offhand_prop = Some(OffhandProp {
+            ptr: obj.address(),
+            slot: obj.slot(),
+            handle: obj_h,
+            model_hash: desired_model,
+            ped_ptr,
+            ped_slot,
+            bone_idx,
+            textures_synced,
+            tex_sync_attempts: if textures_synced { MAX_TEX_SYNC_ATTEMPTS } else { 1 },
+        });
+        viper::log!(
+            "dual-wield: attached off-hand gun model={:#x} to BONE_L_HAND idx={bone_idx} aim_tracking={} tex_synced={textures_synced}",
+            desired_model,
+            self.aim_tracking
+        );
+    }
+
+    fn tick(&mut self, g: &Game<'_>) {
+        let Ok(me) = g.player() else {
+            self.primed = false;
+            self.last_attack_input_ms = 0;
+            self.despawn_prop(Some(g), "no_player");
+            return;
+        };
+
+        self.natives.ensure();
+
+        let now = sys::now_ms();
+        let in_veh = me.vehicle().ok().flatten();
+        let attack_held = is_fire_control_active(g, in_veh.is_some());
+        if attack_held {
+            self.last_attack_input_ms = now;
+        }
+
+        self.sync_offhand_prop(g, &me, attack_held, now);
+
+        let fired_ms = me.last_fired_ms().unwrap_or(0);
+        if !self.primed {
+            self.last_fired_ms = fired_ms;
+            self.primed = true;
+            return;
+        }
+        if fired_ms == 0 || fired_ms == self.last_fired_ms {
+            return;
+        }
+        self.last_fired_ms = fired_ms;
+
+        // Suppress any asynchronous `last_fired_ms` echo produced by our own off-hand shot.
+        if now.saturating_sub(self.last_offhand_shot_ms) < MIN_OFFHAND_INTERVAL_MS {
+            return;
+        }
+
+        if !self.enabled || self.menu_open || g.cutscene_active() {
+            return;
+        }
+        if me.death_state().ok() != Some(DeathState::Alive) {
+            return;
+        }
+
+        // Require the player to actually be pulling (or have just tapped) the fire trigger.
+        let within_grace = self.last_attack_input_ms != 0
+            && now.saturating_sub(self.last_attack_input_ms) <= ATTACK_GRACE_MS;
+        if !attack_held && !within_grace {
+            return;
+        }
+
+        // Require the player to actively hold a dual-wieldable firearm right now.
+        // Never fire when unarmed, holstered, or holding melee/thrown weapons.
+        let Some(held) = me.weapon_in_hand().ok().flatten() else {
+            return;
+        };
+        self.ensure_catalog(g);
+        if !self.is_dual_wieldable_firearm(held) {
+            return;
+        }
+        if in_veh.is_none()
+            && self.natives.equip_comp_fn != 0
+            && hand_object_info(self.natives.equip_comp_fn, me.entity().address()).is_none()
+        {
+            return;
+        }
+
+        let weapon = self.active_offhand_weapon(held);
+        let muzzle_len = Self::muzzle_length_for_group(self.weapon_group(weapon));
+
+        let Ok(pos) = me.position() else { return };
+        let Ok(owner) = me.entity().handle() else { return };
+        let ignore = in_veh
+            .as_ref()
+            .and_then(|v| v.entity().handle().ok())
+            .unwrap_or(owner);
+
+        let cam = g.gameplay_camera();
+        let [cam_right, cam_fwd, _cam_up] = math::basis_of(cam.rotation);
+
+        // Fire from the off-hand gun prop's actual muzzle tip (with fallback to left-hand bone,
+        // then camera-relative left-side offset when in a vehicle or when the prop is hidden).
+        let muzzle = if let Some(prop) = self.offhand_prop.filter(|p| p.is_alive()) {
+            if let Ok(ent) = g.entity_from_handle(prop.handle) {
+                if let Ok(prop_pos) = ent.position() {
+                    prop_pos + cam_fwd * muzzle_len
+                } else {
+                    pos - cam_right * 0.38 + cam_fwd * 0.65 + Vec3::new(0.0, 0.0, 0.45)
+                }
+            } else {
+                pos - cam_right * 0.38 + cam_fwd * 0.65 + Vec3::new(0.0, 0.0, 0.45)
+            }
+        } else if in_veh.is_some() {
+            pos - cam_right * 0.65 + cam_fwd * 0.95 + Vec3::new(0.0, 0.0, 0.55)
+        } else if let Some(hand_pos) = left_hand_world_pos(&me) {
+            hand_pos + cam_fwd * muzzle_len
+        } else {
+            pos - cam_right * 0.38 + cam_fwd * 0.65 + Vec3::new(0.0, 0.0, 0.45)
+        };
+        let target = cam.position + cam_fwd * 100.0;
+
+        if self.natives
+            .shoot_bullet(muzzle, target, self.damage(), weapon.hash(), owner, ignore)
+        {
+            self.last_offhand_shot_ms = now;
+            // Consume the tap grace window when the trigger isn't held so a single tap fires once.
+            if !attack_held {
+                self.last_attack_input_ms = 0;
+            }
+            // Immediately absorb any synchronous `last_fired_ms` update caused by our own shot
+            // so `SHOOT_SINGLE_BULLET_BETWEEN_COORDS` can never re-trigger itself on the next tick.
+            if let Ok(after_ms) = me.last_fired_ms() {
+                if after_ms != 0 {
+                    self.last_fired_ms = after_ms;
+                }
+            }
+        }
+    }
+}
+
+fn cycle_step(cur: i32, steps: &[i32]) -> i32 {
+    if let Some(i) = steps.iter().position(|&v| v == cur) {
+        steps[(i + 1) % steps.len()]
+    } else {
+        steps[0]
+    }
+}
+
+fn wrap_deg(d: i32) -> i32 {
+    let mut v = d % 360;
+    if v > 180 {
+        v -= 360;
+    } else if v <= -180 {
+        v += 360;
+    }
+    v
+}
+
+struct DualWieldMenu {
+    state: Rc<RefCell<State>>,
+}
+
+impl DualWieldMenu {
+    fn build_main(&self, g: &Game<'_>) -> Page {
+        let mut st = self.state.borrow_mut();
+        st.ensure_catalog(g);
+        let second_label = if st.mirror_held {
+            String::from("Mirror Held Gun")
+        } else if let Some(w) = st.second_weapon {
+            st.label_for(w)
+        } else {
+            String::from("None (pick one)")
+        };
+
+        let rows = alloc::vec![
+            Row::toggle("Dual Wield", st.enabled)
+                .description("Hold and fire a second weapon in your left hand whenever you shoot"),
+            Row::toggle("Show Off-Hand Gun", st.show_prop)
+                .description("Visibly attach the second weapon model to your left hand"),
+            Row::toggle("Dynamic Aim Tracking", st.aim_tracking)
+                .description("Align the off-hand gun with your crosshair & recoil when shooting, and mirror your carry stance when idle"),
+            Row::toggle("Mirror Held Weapon (Akimbo)", st.mirror_held)
+                .description("Automatically dual-wield a copy of whatever weapon you are holding"),
+            Row::submenu("Choose Second Weapon")
+                .detail(second_label)
+                .description("Pick any weapon from the GTA VI catalog as your off-hand gun"),
+            Row::action("Off-Hand Bullet Damage")
+                .detail(format!("{}", st.damage()))
+                .description("Cycle damage per shot for the second weapon"),
+            Row::submenu("Off-Hand Grip Alignment")
+                .detail(String::from(st.grip_profile_label()))
+                .description("Pick a weapon grip profile (Auto / Pistol / SMG / Rifle) or fine-tune palm offset & angles"),
+            Row::action("Give Selected Second Weapon to Player")
+                .description("Adds the chosen second weapon with ammo to your inventory"),
+        ];
+        Page::new(PAGE_MAIN, format!("Dual Wield v{MOD_VERSION}"), rows)
+    }
+
+    fn build_align(&self) -> Page {
+        let st = self.state.borrow();
+        let rows = alloc::vec![
+            Row::action("Grip Profile")
+                .detail(String::from(st.grip_profile_label()))
+                .description("Cycle preset left-hand grip profiles: Auto (by weapon), Pistol, SMG, or Rifle"),
+            Row::action("Grip Offset X (Palm)")
+                .detail(format!("{:+.2} m", st.pos_cm[0] as f32 * 0.01))
+                .description("Cycle X offset relative to the left hand bone"),
+            Row::action("Grip Offset Y (Side)")
+                .detail(format!("{:+.2} m", st.pos_cm[1] as f32 * 0.01))
+                .description("Cycle Y offset relative to the left hand bone"),
+            Row::action("Grip Offset Z (Height)")
+                .detail(format!("{:+.2} m", st.pos_cm[2] as f32 * 0.01))
+                .description("Cycle Z offset relative to the left hand bone"),
+            Row::action("Grip Pitch")
+                .detail(format!("{} deg", st.rot_deg[0]))
+                .description("Rotate off-hand gun pitch by +15 degrees"),
+            Row::action("Grip Roll")
+                .detail(format!("{} deg", st.rot_deg[1]))
+                .description("Rotate off-hand gun roll by +15 degrees"),
+            Row::action("Grip Yaw")
+                .detail(format!("{} deg", st.rot_deg[2]))
+                .description("Rotate off-hand gun yaw by +15 degrees"),
+            Row::action("Flip Grip 180 deg (Roll)")
+                .description("Quickly flip the off-hand gun upside-down / right-side-up"),
+            Row::action("Reset Grip Alignment to Defaults")
+                .description("Restore Auto profile and default left-hand position and rotation"),
+        ];
+        Page::new(PAGE_ALIGN, "Off-Hand Grip Alignment", rows)
+    }
+
+    fn build_categories(&self, g: &Game<'_>) -> Page {
+        let mut st = self.state.borrow_mut();
+        let groups = st.by_group(g);
+        st.open_groups.clear();
+        let mut rows = Vec::new();
+        for (grp, list) in &groups {
+            st.open_groups.push(grp.clone());
+            rows.push(
+                Row::submenu(format!("{grp} ({})", list.len()))
+                    .description("Pick any weapon in this category as your second gun"),
+            );
+        }
+        Page::new(PAGE_CATEGORIES, "Second Weapon Category", rows)
+    }
+
+    fn build_weapons(&self, g: &Game<'_>, grp: &str) -> Page {
+        let mut st = self.state.borrow_mut();
+        let groups = st.by_group(g);
+        let list = groups.get(grp).cloned().unwrap_or_default();
+        let selected = st.second_weapon;
+        st.open_weapons = list.clone();
+
+        let rows: Vec<Row> = list
+            .iter()
+            .map(|w| {
+                let detail = if selected == Some(w.weapon) && !st.mirror_held {
+                    "selected"
+                } else {
+                    ""
+                };
+                Row::action(w.label())
+                    .detail(detail)
+                    .description("Set as your off-hand dual-wield weapon")
+            })
+            .collect();
+        Page::new(PAGE_WEAPONS, format!("{grp} ({})", list.len()), rows)
+    }
+
+    fn save_align(&self, g: &Game<'_>) {
+        let st = self.state.borrow();
+        let _ = g.store().set("dual_wield.grip_profile", st.grip_profile as i64);
+        let _ = g.store().set("dual_wield.pos_x_cm", st.pos_cm[0] as i64);
+        let _ = g.store().set("dual_wield.pos_y_cm", st.pos_cm[1] as i64);
+        let _ = g.store().set("dual_wield.pos_z_cm", st.pos_cm[2] as i64);
+        let _ = g.store().set("dual_wield.rot_x_deg", st.rot_deg[0] as i64);
+        let _ = g.store().set("dual_wield.rot_y_deg", st.rot_deg[1] as i64);
+        let _ = g.store().set("dual_wield.rot_z_deg", st.rot_deg[2] as i64);
+    }
+}
+
+impl MenuHandler for DualWieldMenu {
+    fn open(&mut self, g: &Game<'_>) -> Result<Page> {
+        self.state.borrow_mut().menu_open = true;
+        Ok(self.build_main(g))
+    }
+
+    fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
+        match event {
+            Event::Closed => {
+                let mut st = self.state.borrow_mut();
+                st.menu_open = false;
+                st.primed = false;
+                st.last_attack_input_ms = 0;
+            }
+            Event::Toggled {
+                page: PAGE_MAIN,
+                row: ROW_ENABLE,
+                on,
+            } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.enabled = on;
+                    st.primed = false;
+                    st.last_attack_input_ms = 0;
+                    if !on {
+                        st.despawn_prop(Some(g), "menu_disabled");
+                    }
+                }
+                let _ = g.store().set("dual_wield.enabled", on);
+                let _ = g.notify(if on {
+                    "Dual Wield: ON"
+                } else {
+                    "Dual Wield: OFF"
+                });
+            }
+            Event::Toggled {
+                page: PAGE_MAIN,
+                row: ROW_SHOW_PROP,
+                on,
+            } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.show_prop = on;
+                    if !on {
+                        st.despawn_prop(Some(g), "show_prop_off");
+                    }
+                }
+                let _ = g.store().set("dual_wield.show_prop", on);
+                let _ = g.notify(if on {
+                    "Off-Hand Gun Visual: ON"
+                } else {
+                    "Off-Hand Gun Visual: OFF"
+                });
+            }
+            Event::Toggled {
+                page: PAGE_MAIN,
+                row: ROW_AIM_TRACKING,
+                on,
+            } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.aim_tracking = on;
+                    st.smoothed_barrel = None;
+                    st.smoothed_up = None;
+                    st.reattach_needed = true;
+                }
+                let _ = g.store().set("dual_wield.aim_tracking", on);
+                let _ = g.notify(if on {
+                    "Dynamic Aim Tracking: ON"
+                } else {
+                    "Dynamic Aim Tracking: OFF (static grip)"
+                });
+            }
+            Event::Toggled {
+                page: PAGE_MAIN,
+                row: ROW_MIRROR,
+                on,
+            } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.mirror_held = on;
+                }
+                let _ = g.store().set("dual_wield.mirror_held", on);
+                let refreshed = self.build_main(g);
+                if let Some(p) = menu.page_mut() {
+                    p.set_rows(refreshed.rows);
+                }
+                let _ = g.notify(if on {
+                    "Akimbo Mirror: ON (matches held gun)"
+                } else {
+                    "Akimbo Mirror: OFF (uses custom second gun)"
+                });
+            }
+            Event::Selected {
+                page: PAGE_MAIN,
+                row: ROW_PICK_WEAPON,
+            } => {
+                menu.push(self.build_categories(g));
+            }
+            Event::Selected {
+                page: PAGE_MAIN,
+                row: ROW_DAMAGE,
+            } => {
+                let dmg = {
+                    let mut st = self.state.borrow_mut();
+                    st.damage_idx = (st.damage_idx + 1) % DAMAGE_PRESETS.len();
+                    st.damage()
+                };
+                let _ = g
+                    .store()
+                    .set("dual_wield.damage_idx", self.state.borrow().damage_idx as i64);
+                let refreshed = self.build_main(g);
+                if let Some(p) = menu.page_mut() {
+                    p.set_rows(refreshed.rows);
+                }
+                let _ = g.notify(&format!("Dual Wield damage: {dmg}"));
+            }
+            Event::Selected {
+                page: PAGE_MAIN,
+                row: ROW_ALIGN,
+            } => {
+                menu.push(self.build_align());
+            }
+            Event::Selected {
+                page: PAGE_MAIN,
+                row: ROW_GIVE_SECOND,
+            } => {
+                let w_opt = self.state.borrow().second_weapon;
+                if let Some(w) = w_opt {
+                    let label = self.state.borrow().label_for(w);
+                    if let Ok(me) = g.player() {
+                        let _ = me.give_weapon(w, 500);
+                        let _ = g.notify(&format!("Gave {label}"));
+                    }
+                } else {
+                    let _ = g.notify("Choose a second weapon first");
+                }
+            }
+            Event::Selected {
+                page: PAGE_ALIGN,
+                row,
+            } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    match row {
+                        ROW_ALIGN_PROFILE => {
+                            st.grip_profile = (st.grip_profile + 1) % GRIP_PROFILE_LABELS.len();
+                            match st.grip_profile {
+                                0 => st.pos_cm = DEFAULT_POS_CM,
+                                1 => st.pos_cm = GRIP_PISTOL_POS_CM,
+                                2 => st.pos_cm = GRIP_SMG_POS_CM,
+                                3 => st.pos_cm = GRIP_RIFLE_POS_CM,
+                                _ => {}
+                            }
+                            st.rot_deg = DEFAULT_ROT_DEG;
+                        }
+                        ROW_ALIGN_X => st.pos_cm[0] = cycle_step(st.pos_cm[0], POS_X_STEPS_CM),
+                        ROW_ALIGN_Y => st.pos_cm[1] = cycle_step(st.pos_cm[1], POS_Y_STEPS_CM),
+                        ROW_ALIGN_Z => st.pos_cm[2] = cycle_step(st.pos_cm[2], POS_Z_STEPS_CM),
+                        ROW_ALIGN_PITCH => {
+                            st.rot_deg[0] = wrap_deg(st.rot_deg[0] + ROT_STEP_DEG)
+                        }
+                        ROW_ALIGN_ROLL => {
+                            st.rot_deg[1] = wrap_deg(st.rot_deg[1] + ROT_STEP_DEG)
+                        }
+                        ROW_ALIGN_YAW => st.rot_deg[2] = wrap_deg(st.rot_deg[2] + ROT_STEP_DEG),
+                        ROW_ALIGN_FLIP => st.rot_deg[1] = wrap_deg(st.rot_deg[1] + 180),
+                        ROW_ALIGN_RESET => {
+                            st.grip_profile = 0;
+                            st.pos_cm = DEFAULT_POS_CM;
+                            st.rot_deg = DEFAULT_ROT_DEG;
+                        }
+                        _ => {}
+                    }
+                    st.reattach_needed = true;
+                }
+                self.save_align(g);
+                let refreshed = self.build_align();
+                if let Some(p) = menu.page_mut() {
+                    p.set_rows(refreshed.rows);
+                }
+            }
+            Event::Selected {
+                page: PAGE_CATEGORIES,
+                row,
+            } => {
+                let grp_opt = self.state.borrow().open_groups.get(row).cloned();
+                if let Some(grp) = grp_opt {
+                    menu.push(self.build_weapons(g, &grp));
+                }
+            }
+            Event::Selected {
+                page: PAGE_WEAPONS,
+                row,
+            } => {
+                let w_opt = self.state.borrow().open_weapons.get(row).cloned();
+                if let Some(w) = w_opt {
+                    {
+                        let mut st = self.state.borrow_mut();
+                        st.second_weapon = Some(w.weapon);
+                        st.mirror_held = false;
+                        st.enabled = true;
+                        st.primed = false;
+                        st.last_attack_input_ms = 0;
+                    }
+                    let _ = g
+                        .store()
+                        .set("dual_wield.second_hash", w.weapon.hash() as i64);
+                    let _ = g.store().set("dual_wield.mirror_held", false);
+                    let _ = g.store().set("dual_wield.enabled", true);
+                    let _ = g.notify(&format!("Second weapon: {} (Dual Wield ON)", w.label()));
+                    let grp = State::group_of(&w).to_string();
+                    let refreshed = self.build_weapons(g, &grp);
+                    if let Some(p) = menu.page_mut() {
+                        p.set_rows(refreshed.rows);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn register(m: &mut Mod) {
+    let state = Rc::new(RefCell::new(State::new()));
+
+    let s_start = Rc::clone(&state);
+    m.on_start(move |g| {
+        {
+            let mut st = s_start.borrow_mut();
+            st.enabled = g.store().get_bool("dual_wield.enabled").unwrap_or(false);
+            st.show_prop = g.store().get_bool("dual_wield.show_prop").unwrap_or(true);
+            st.aim_tracking = g.store().get_bool("dual_wield.aim_tracking").unwrap_or(true);
+            st.mirror_held = g.store().get_bool("dual_wield.mirror_held").unwrap_or(true);
+            if let Some(h) = g.store().get_i64("dual_wield.second_hash") {
+                if h > 0 {
+                    st.second_weapon = Some(Weapon::from_hash(h as u32));
+                }
+            }
+            if let Some(idx) = g.store().get_i64("dual_wield.damage_idx") {
+                if idx >= 0 {
+                    st.damage_idx = (idx as usize) % DAMAGE_PRESETS.len();
+                }
+            }
+            if let Some(prof) = g.store().get_i64("dual_wield.grip_profile") {
+                if prof >= 0 {
+                    st.grip_profile = (prof as usize) % GRIP_PROFILE_LABELS.len();
+                }
+            }
+            if let Some(v) = g.store().get_i64("dual_wield.pos_x_cm") {
+                st.pos_cm[0] = v as i32;
+            }
+            if let Some(v) = g.store().get_i64("dual_wield.pos_y_cm") {
+                st.pos_cm[1] = v as i32;
+            }
+            if let Some(v) = g.store().get_i64("dual_wield.pos_z_cm") {
+                st.pos_cm[2] = v as i32;
+            }
+            if let Some(v) = g.store().get_i64("dual_wield.rot_x_deg") {
+                st.rot_deg[0] = wrap_deg(v as i32);
+            }
+            if let Some(v) = g.store().get_i64("dual_wield.rot_y_deg") {
+                st.rot_deg[1] = wrap_deg(v as i32);
+            }
+            if let Some(v) = g.store().get_i64("dual_wield.rot_z_deg") {
+                st.rot_deg[2] = wrap_deg(v as i32);
+            }
+            st.natives.ensure();
+            st.primed = false;
+        }
+        let s_tick = Rc::clone(&s_start);
+        g.every(16, move |g| {
+            s_tick.borrow_mut().tick(g);
+            Ok(Flow::Continue)
+        });
+        Ok(())
+    });
+
+    let s_unload = Rc::clone(&state);
+    m.on_unload(move |g| {
+        s_unload.borrow_mut().despawn_prop(Some(g), "mod_unload");
+        Ok(())
+    });
+
+    let s_toggle = Rc::clone(&state);
+    m.unbound_action("toggle_dual_wield", move |g| {
+        let on = {
+            let mut st = s_toggle.borrow_mut();
+            st.enabled = !st.enabled;
+            st.primed = false;
+            st.last_attack_input_ms = 0;
+            if !st.enabled {
+                st.despawn_prop(Some(g), "hotkey_disabled");
+            }
+            st.enabled
+        };
+        let _ = g.store().set("dual_wield.enabled", on);
+        let _ = g.notify(if on {
+            "Dual Wield: ON"
+        } else {
+            "Dual Wield: OFF"
+        });
+        Ok(())
+    });
+
+    let s_menu = Rc::clone(&state);
+    m.mod_menu(DualWieldMenu { state: s_menu });
+}

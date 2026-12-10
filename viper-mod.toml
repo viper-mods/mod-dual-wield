@@ -1,0 +1,7 @@
+# What the VIper marketplace needs to know about this mod. The version is the one in Cargo.toml.
+id = "dual-wield"
+dll = "viper_dual_wield.dll"
+name = "Dual Wield (Shoot 2 Guns)"
+description = "Shoot two guns at once with a visible 3D off-hand weapon in your left hand! v0.2.2 mirrors live weapon shader textures from your right-hand gun onto the off-hand prop, adds Dynamic Aim Tracking (aligns the off-hand barrel straight at your crosshair while aiming/firing with snappy recoil kick, and mirrors your right-hand carry stance while walking), plus Auto/Pistol/SMG/Rifle grip profiles."
+license = "GPL-3.0-or-later"
+abi = 2
