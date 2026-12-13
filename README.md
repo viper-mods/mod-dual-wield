@@ -26,3 +26,7 @@ Don't edit `.github/` or `CODEOWNERS`: they come from the VIper template.
 ## License
 
 GPL-3.0-or-later. See `LICENSE`.
+
+## Credits
+
+- **jordan23** (`@jordan230747`, [Discord](https://discord.com/users/1187572662147485697)) — original Shoot 2 Guns at Once request & playtesting
