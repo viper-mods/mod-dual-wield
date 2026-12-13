@@ -43,7 +43,7 @@ use viper_rt::sys;
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.2.8";
+const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const CTRL_ATTACK2: Control = Control::named("INPUT_ATTACK2");
 const CTRL_VEH_ATTACK: Control = Control::named("INPUT_VEH_ATTACK");
@@ -515,19 +515,124 @@ impl Grip {
     }
 }
 
-/// The attachment rotation (radians) that makes the off-hand gun parallel to the right-hand gun
-/// (same barrel line and sight-up), from the left hand where it is now. Used while aiming: the
-/// game's two-handed aim puts the left hand on the right gun, where the mirrored grip would point
-/// the off-hand gun across it.
-fn parallel_to_right_gun(me: &Ped<'_>, rh_obj: usize) -> Option<Vec3> {
-    let (_, hand) = bone_world_frame(me, g_layout::native_mesh::BONE_L_HAND)?;
-    // SAFETY: `rh_obj` is a live CObject from `hand_object_info` (checked against the object pool).
-    let gun = unsafe { engine::basis(rh_obj) };
-    let g = Grip {
-        pos: Vec3::new(0.0, 0.0, 0.0),
-        axes: [mat_t_vec(&hand, gun[0]), mat_t_vec(&hand, gun[1]), mat_t_vec(&hand, gun[2])],
+/// Minimum side-to-side separation (metres) between the right-hand and off-hand guns while
+/// aiming, shooting, or in a two-handed combat stance so both guns stay clearly separated instead
+/// of merging together when GTA VI's animation brings `BONE_L_HAND` onto the right-hand grip.
+fn min_aim_separation_for_group(group: &str) -> f32 {
+    match group {
+        "Pistol" | "Pistols" | "Handgun" | "Handguns" | "Stun" => 0.28,
+        "SMG" | "SMGs" | "Machine Pistol" | "Submachine Gun" => 0.30,
+        _ => 0.34,
+    }
+}
+
+/// Computes `(pos_offset_in_lhand, rot_rad_in_lhand)` that places the off-hand gun cleanly to the
+/// shooter's left of `rh_pos` (at `min_sep` metres) and parallel to `rh_basis` whenever `aiming`
+/// is true or GTA VI's two-handed pose brings the unseparated off-hand position closer than
+/// `min_sep` to `rh_pos`.
+///
+/// Returns `None` when not aiming and the natural `BONE_L_HAND` grip is already at least `min_sep`
+/// away from the right-hand gun (relaxed idle / walking).
+#[allow(clippy::too_many_arguments)]
+fn compute_akimbo_attach_pose(
+    l_hand_pos: Vec3,
+    l_hand_basis: Mat3,
+    rh_pos: Vec3,
+    rh_basis: Mat3,
+    ped_right: Vec3,
+    base_local_pos: Vec3,
+    user_delta_cm: [i32; 3],
+    user_rot_deg: [i32; 3],
+    static_rot_rad: Vec3,
+    min_sep: f32,
+    aiming: bool,
+    mirror_grip: bool,
+) -> Option<(Vec3, Vec3)> {
+    let base_world_pos = l_hand_pos + apply_basis(l_hand_basis, base_local_pos);
+    let raw_dist = (base_world_pos - rh_pos).length();
+    if !aiming && raw_dist >= min_sep {
+        return None;
+    }
+
+    let gun_fwd = normalize(rh_basis[0])?;
+    let world_up = Vec3::new(0.0, 0.0, 1.0);
+    // Right-handed Z-up: `cross(+Z, fwd)` points horizontally to the shooter's LEFT.
+    let left_dir = normalize(cross(world_up, gun_fwd)).or_else(|| normalize(ped_right * -1.0))?;
+
+    let dx = user_delta_cm[0] as f32 * 0.01;
+    let dy = user_delta_cm[1] as f32 * 0.01;
+    let dz = user_delta_cm[2] as f32 * 0.01;
+    let sep = (min_sep + dy).max(0.18);
+    let desired_world_pos = rh_pos + left_dir * sep + gun_fwd * dx + world_up * dz;
+    let local_pos = mat_t_vec(&l_hand_basis, desired_world_pos - l_hand_pos);
+    if !local_pos.is_finite() {
+        return None;
+    }
+
+    let local_rot = if mirror_grip {
+        let mut target_world_axes = rh_basis;
+        if user_rot_deg != [0, 0, 0] {
+            let user_r = Rotation {
+                pitch: (user_rot_deg[0] as f32).to_radians(),
+                roll: (user_rot_deg[1] as f32).to_radians(),
+                yaw: (user_rot_deg[2] as f32).to_radians(),
+            };
+            let [ux, uy, uz] = math::basis_of(user_r);
+            target_world_axes = [
+                apply_basis(rh_basis, ux),
+                apply_basis(rh_basis, uy),
+                apply_basis(rh_basis, uz),
+            ];
+        }
+        let g = Grip {
+            pos: Vec3::new(0.0, 0.0, 0.0),
+            axes: [
+                mat_t_vec(&l_hand_basis, target_world_axes[0]),
+                mat_t_vec(&l_hand_basis, target_world_axes[1]),
+                mat_t_vec(&l_hand_basis, target_world_axes[2]),
+            ],
+        };
+        g.rot_rad()?
+    } else {
+        static_rot_rad
     };
-    g.rot_rad()
+
+    Some((local_pos, local_rot))
+}
+
+/// Live-world wrapper around [`compute_akimbo_attach_pose`].
+fn akimbo_pose_for_live_ped(
+    me: &Ped<'_>,
+    rh_obj: usize,
+    base_local_pos: Vec3,
+    user_delta_cm: [i32; 3],
+    user_rot_deg: [i32; 3],
+    static_rot_rad: Vec3,
+    min_sep: f32,
+    aiming: bool,
+    mirror_grip: bool,
+) -> Option<(Vec3, Vec3)> {
+    let (l_hand_pos, l_hand_basis) = bone_world_frame(me, g_layout::native_mesh::BONE_L_HAND)?;
+    let [ped_right, _, _] = me.basis().ok()?;
+    // SAFETY: `rh_obj` is a live CObject from `hand_object_info` (checked against the object pool).
+    let (rh_pos, rh_basis) = unsafe { (engine::position(rh_obj), engine::basis(rh_obj)) };
+    if !rh_pos.is_finite() {
+        return None;
+    }
+    compute_akimbo_attach_pose(
+        l_hand_pos,
+        l_hand_basis,
+        rh_pos,
+        rh_basis,
+        ped_right,
+        base_local_pos,
+        user_delta_cm,
+        user_rot_deg,
+        static_rot_rad,
+        min_sep,
+        aiming,
+        mirror_grip,
+    )
 }
 
 /// Measures the right-hand gun's grip (its pose in right-hand bone space) and mirrors it into
@@ -1103,20 +1208,35 @@ impl State {
                 }
 
                 // Attach once; the game then carries the gun with the hand bone every frame. Only a
-                // new measured grip, an alignment change or aiming attaches it again.
+                // new measured grip, an alignment change, aiming, or two-handed proximity attaches
+                // it again.
                 let (pos, rot, measured) = self.grip_pose(active_weapon, held_model);
-                // Aiming: still in the left hand, but parallel to the right gun (updated while aiming,
-                // as the left hand moves relative to it); back to the grip once the aim ends.
-                if aiming && self.mirror_grip {
-                    let par = held_info.and_then(|(rh_obj, _)| parallel_to_right_gun(me, rh_obj));
-                    if let (Some(par_rot), Ok(ped_h)) = (par, ped_ent.handle()) {
-                        self.natives.attach_to_bone(prop.handle, ped_h, bone_idx, pos, par_rot);
-                        if !prop.aim_attached {
-                            prop.aim_attached = true;
-                            self.offhand_prop = Some(prop);
-                        }
-                        return;
+                let user_delta = [
+                    self.pos_cm[0] - DEFAULT_POS_CM[0],
+                    self.pos_cm[1] - DEFAULT_POS_CM[1],
+                    self.pos_cm[2] - DEFAULT_POS_CM[2],
+                ];
+                let min_sep = min_aim_separation_for_group(self.weapon_group(active_weapon));
+                let akimbo = held_info.and_then(|(rh_obj, _)| {
+                    akimbo_pose_for_live_ped(
+                        me,
+                        rh_obj,
+                        pos,
+                        user_delta,
+                        self.rot_deg,
+                        rot,
+                        min_sep,
+                        aiming,
+                        self.mirror_grip,
+                    )
+                });
+                if let (Some((ak_pos, ak_rot)), Ok(ped_h)) = (akimbo, ped_ent.handle()) {
+                    self.natives.attach_to_bone(prop.handle, ped_h, bone_idx, ak_pos, ak_rot);
+                    if !prop.aim_attached {
+                        prop.aim_attached = true;
+                        self.offhand_prop = Some(prop);
                     }
+                    return;
                 }
                 if prop.aim_attached {
                     prop.aim_attached = false;
@@ -1153,7 +1273,30 @@ impl State {
             return;
         };
 
-        let (init_pos, init_rot, measured) = self.grip_pose(active_weapon, held_model);
+        let (base_pos, base_rot, measured) = self.grip_pose(active_weapon, held_model);
+        let user_delta = [
+            self.pos_cm[0] - DEFAULT_POS_CM[0],
+            self.pos_cm[1] - DEFAULT_POS_CM[1],
+            self.pos_cm[2] - DEFAULT_POS_CM[2],
+        ];
+        let min_sep = min_aim_separation_for_group(self.weapon_group(active_weapon));
+        let akimbo_init = held_info.and_then(|(rh_obj, _)| {
+            akimbo_pose_for_live_ped(
+                me,
+                rh_obj,
+                base_pos,
+                user_delta,
+                self.rot_deg,
+                base_rot,
+                min_sep,
+                aiming,
+                self.mirror_grip,
+            )
+        });
+        let (init_pos, init_rot, aim_attached) = match akimbo_init {
+            Some((p, r)) => (p, r, true),
+            None => (base_pos, base_rot, false),
+        };
 
         self.natives.set_entity_collision(obj_h, false);
         if !self.natives.attach_to_bone(obj_h, ped_h, bone_idx, init_pos, init_rot) {
@@ -1178,7 +1321,7 @@ impl State {
             textures_synced,
             tex_sync_attempts: if textures_synced { MAX_TEX_SYNC_ATTEMPTS } else { 1 },
             grip_measured: measured,
-            aim_attached: false,
+            aim_attached,
         });
         viper::log!(
             "dual-wield: attached off-hand gun model={:#x} to BONE_L_HAND idx={bone_idx} measured_grip={measured} tex_synced={textures_synced}",
@@ -1272,7 +1415,13 @@ impl State {
         let muzzle = if let Some(prop) = self.offhand_prop.filter(|p| p.is_alive()) {
             if let Ok(ent) = g.entity_from_handle(prop.handle) {
                 if let Ok(prop_pos) = ent.position() {
-                    prop_pos + cam_fwd * muzzle_len
+                    let barrel_dir = ent
+                        .basis()
+                        .ok()
+                        .and_then(|b| normalize(b[0]))
+                        .filter(|d| d.dot(cam_fwd) > 0.5)
+                        .unwrap_or(cam_fwd);
+                    prop_pos + barrel_dir * muzzle_len
                 } else {
                     pos - cam_right * 0.38 + cam_fwd * 0.65 + Vec3::new(0.0, 0.0, 0.45)
                 }
@@ -1754,4 +1903,175 @@ fn register(m: &mut Mod) {
 
     let s_menu = Rc::clone(&state);
     m.mod_menu(DualWieldMenu { state: s_menu });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ident_basis() -> Mat3 {
+        [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ]
+    }
+
+    #[test]
+    fn akimbo_separates_pistols_when_two_handed_aim_pulls_hands_together() {
+        // Exact measured geometry from live GTA VI pistol aiming (r_hand and l_hand 7.7 cm apart,
+        // base off-hand position only 3.7 cm from right-hand pistol).
+        let l_hand_pos = Vec3::new(-2268.841, -5699.316, 5.015);
+        let rh_pos = Vec3::new(-2268.940, -5699.210, 5.110);
+        // Gun barrel pointing North (+Y), side along -X, sights up (+Z)
+        let rh_basis = [
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ];
+        // Arbitrary rotated left hand bone
+        let l_hand_basis = math::basis_of(Rotation {
+            pitch: 0.4,
+            roll: -1.1,
+            yaw: 0.7,
+        });
+        let base_local_pos = Vec3::new(0.149, 0.054, 0.045);
+        let ped_right = Vec3::new(1.0, 0.0, 0.0);
+        let min_sep = min_aim_separation_for_group("Pistol");
+
+        let (local_pos, local_rot) = compute_akimbo_attach_pose(
+            l_hand_pos,
+            l_hand_basis,
+            rh_pos,
+            rh_basis,
+            ped_right,
+            base_local_pos,
+            [0, 0, 0],
+            [0, 0, 0],
+            Vec3::new(0.0, 0.0, 0.0),
+            min_sep,
+            true,
+            true,
+        )
+        .expect("aiming must return separated akimbo pose");
+
+        // Reconstruct world position of the attached off-hand pistol on BONE_L_HAND:
+        let world_pos = l_hand_pos + apply_basis(l_hand_basis, local_pos);
+        let sep = (world_pos - rh_pos).length();
+        assert!(
+            abs(sep - min_sep) < 1e-4,
+            "expected {min_sep}m separation, got {sep}m"
+        );
+        // Must sit directly to the shooter's LEFT (-X when facing +Y) at the same height!
+        assert!(world_pos.x < rh_pos.x - 0.27);
+        assert!(abs(world_pos.y - rh_pos.y) < 1e-4);
+        assert!(abs(world_pos.z - rh_pos.z) < 1e-4);
+
+        // Reconstruct world orientation and confirm it is parallel to the right-hand pistol!
+        let local_basis = math::basis_of(Rotation {
+            pitch: local_rot.x,
+            roll: local_rot.y,
+            yaw: local_rot.z,
+        });
+        let world_fwd = apply_basis(l_hand_basis, local_basis[0]);
+        let world_up = apply_basis(l_hand_basis, local_basis[2]);
+        assert!(world_fwd.dot(rh_basis[0]) > 0.999);
+        assert!(world_up.dot(rh_basis[2]) > 0.999);
+    }
+
+    #[test]
+    fn akimbo_stays_separated_in_post_shot_two_handed_stance_and_releases_in_idle() {
+        let rh_pos = Vec3::new(0.0, 0.5, 1.2);
+        let rh_basis = [
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ];
+        let l_hand_basis = ident_basis();
+        let ped_right = Vec3::new(1.0, 0.0, 0.0);
+        let min_sep = min_aim_separation_for_group("Pistol");
+
+        // 1. Not pressing aim, but hands are still 6 cm apart (two-handed combat-ready stance)
+        let close_l_hand = Vec3::new(-0.06, 0.5, 1.2);
+        let res = compute_akimbo_attach_pose(
+            close_l_hand,
+            l_hand_basis,
+            rh_pos,
+            rh_basis,
+            ped_right,
+            Vec3::new(0.0, 0.0, 0.0),
+            [0, 0, 0],
+            [0, 0, 0],
+            Vec3::new(0.0, 0.0, 0.0),
+            min_sep,
+            false,
+            true,
+        );
+        assert!(res.is_some(), "two-handed proximity must stay separated");
+        let (lp, _) = res.unwrap();
+        let wp = close_l_hand + apply_basis(l_hand_basis, lp);
+        assert!(abs((wp - rh_pos).length() - min_sep) < 1e-4);
+
+        // 2. Relaxed idle: left hand is down at the side (~0.52m away) -> returns None (keep mirrored grip)
+        let idle_l_hand = Vec3::new(-0.52, 0.4, 0.9);
+        let res_idle = compute_akimbo_attach_pose(
+            idle_l_hand,
+            l_hand_basis,
+            rh_pos,
+            rh_basis,
+            ped_right,
+            Vec3::new(0.0, 0.0, 0.0),
+            [0, 0, 0],
+            [0, 0, 0],
+            Vec3::new(0.0, 0.0, 0.0),
+            min_sep,
+            false,
+            true,
+        );
+        assert!(res_idle.is_none(), "relaxed idle must preserve natural mirrored grip");
+    }
+
+    #[test]
+    fn akimbo_rifle_separation_and_user_alignment_deltas() {
+        let rh_pos = Vec3::new(1.0, 2.0, 3.0);
+        let rh_basis = [
+            Vec3::new(1.0, 0.0, 0.0), // pointing East (+X) -> left is North (+Y)
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ];
+        let l_hand_pos = Vec3::new(1.25, 2.02, 3.0); // left hand forward on rifle forend
+        let l_hand_basis = ident_basis();
+        let min_sep = min_aim_separation_for_group("Rifle");
+        assert!(abs(min_sep - 0.34) < 1e-5);
+
+        // User adds +5 cm lateral separation and +2 cm height delta
+        let (lp, _) = compute_akimbo_attach_pose(
+            l_hand_pos,
+            l_hand_basis,
+            rh_pos,
+            rh_basis,
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            [0, 5, 2],
+            [0, 0, 0],
+            Vec3::new(0.0, 0.0, 0.0),
+            min_sep,
+            true,
+            true,
+        )
+        .unwrap();
+        let wp = l_hand_pos + apply_basis(l_hand_basis, lp);
+        assert!(abs(wp.x - rh_pos.x) < 1e-4);
+        assert!(abs((wp.y - rh_pos.y) - 0.39) < 1e-4); // 0.34 + 0.05
+        assert!(abs((wp.z - rh_pos.z) - 0.02) < 1e-4);
+    }
+
+    #[test]
+    fn wrap_deg_and_cycle_step_helpers() {
+        assert_eq!(wrap_deg(195), -165);
+        assert_eq!(wrap_deg(-180), 180);
+        assert_eq!(wrap_deg(0), 0);
+        assert_eq!(cycle_step(9, POS_X_STEPS_CM), 11);
+        assert_eq!(cycle_step(999, POS_X_STEPS_CM), POS_X_STEPS_CM[0]);
+    }
 }

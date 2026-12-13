@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.2.10
+
+- **Fixed: the two guns no longer combine/overlap while aiming or shooting on foot.** GTA VI's
+  two-handed pistol and rifle aiming animations pull the left hand straight onto the right-hand
+  gun (~7 cm apart), which placed the off-hand gun right on top of the right-hand gun (~4 cm apart).
+  Now while aiming, shooting, or in a two-handed combat stance, the off-hand gun is held cleanly
+  separated to your left (28 cm for pistols, 30 cm for SMGs, 34 cm for rifles) and parallel to your
+  right-hand gun, with its bullets and muzzle origin aligned to its own barrel tip. In relaxed idle
+  and walking it still returns to the natural mirrored left-hand grip.
+- The menu title now reads the real package version automatically.
+
 ## v0.2.9
 
 - **Fixed: double presses in mod menus.** With several mods installed, one tap of an arrow key,
