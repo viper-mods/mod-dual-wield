@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.2.11
+
+- **The second gun is now the real gun.** The off-hand gun used to be a bare copy of the weapon's
+  model, so it could look untextured or unfinished next to the gun in your right hand. It is now
+  made by the game the same way it makes the gun in your hand, from your right-hand gun's own
+  weapon data (its parts, attachments and finish), so both guns match. If you picked a different
+  off-hand weapon, you get that weapon's real model; until the game has it in memory, the left hand
+  holds a copy of your right-hand gun.
+- **Muzzle flash on the second gun.** Every off-hand shot now shows a muzzle flash at the tip of
+  the off-hand barrel, and the off-hand bullet starts there too (the barrel length is now read from
+  the gun itself instead of guessed per weapon class).
+- Thanks to **jordan23** for reporting both.
+
 ## v0.2.10
 
 - **Fixed: the two guns no longer combine/overlap while aiming or shooting on foot.** GTA VI's

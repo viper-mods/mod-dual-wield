@@ -1,14 +1,16 @@
 //! Dual Wield (`viper_dual_wield`): Visibly hold & shoot 2 guns at once in GTA VI!
 //!
-//! Spawns a real off-hand weapon prop attached to the player's left hand (`BONE_L_HAND`,
+//! Holds a real off-hand weapon object in the player's left hand (`BONE_L_HAND`,
 //! `0xA49B_BD43`) via GTA VI's `ATTACH_ENTITY_TO_ENTITY` (`0x54F8_6920_9464_42C7`) with
 //! collision disabled (`SET_ENTITY_COLLISION`, `0xF6BA_C473_0990_7DF6`), automatically
 //! matching the weapon in your right hand (or a custom chosen weapon) and cleaning up whenever
 //! you holster, switch weapons, enter a vehicle, swap characters, enter a cutscene, die, or
 //! disable/unload the mod.
 //!
-//! - Mirrors per-instance RAGE9 shader texture views from the live right-hand weapon `CObject`
-//!   onto the spawned off-hand weapon prop so textures/finishes match.
+//! - The off-hand gun is a real weapon object, built by the game's own weapon-object creation from
+//!   the right-hand gun's weapon description (components and finish included), so it looks like
+//!   the gun in your right hand (see `weapon_object`).
+//! - Every off-hand shot plays the weapon muzzle-flash particle at the off-hand barrel.
 //! - Attaches the off-hand gun to `BONE_L_HAND` once, with the right hand's grip mirrored into the
 //!   left hand (measured live per weapon model; bind-pose left/right fix-up), so the game carries it
 //!   with the hand through every animation. While aiming or shooting it is kept parallel to the
@@ -18,6 +20,8 @@
 #![no_std]
 
 extern crate alloc;
+
+mod weapon_object;
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -29,11 +33,9 @@ use core::cell::RefCell;
 use viper::controls::{self, Control};
 use viper::facial::{quat_mul, quat_normalize, quat_rotate_vec3, SkeletonBufferView};
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
-use viper::native_mesh::{
-    self, ped_skeleton, skeleton_bone_index,
-};
+use viper::native_mesh::{ped_skeleton, skeleton_bone_index};
 use viper::weapons;
-use viper::{DeathState, Flow, Game, Mod, Model, Ped, Result, Vec3, Weapon, WeaponModel};
+use viper::{DeathState, EffectOptions, Flow, Game, Mod, ParticleEffect, Ped, Result, Vec3, Weapon, WeaponModel};
 use viper_rt::command::{self as raw, Args, Handle};
 use viper_rt::engine::{self, Pool};
 use viper_rt::layout::game as g_layout;
@@ -59,8 +61,10 @@ const ATTACK_GRACE_MS: u64 = 180;
 const AIM_HOLD_AFTER_SHOT_MS: u64 = 350;
 const MIN_OFFHAND_INTERVAL_MS: u64 = 65;
 
-// Maximum ticks to wait for a newly spawned off-hand CObject's drawable/shader group to initialize.
-const MAX_TEX_SYNC_ATTEMPTS: u8 = 12;
+// How long a weapon-object request may take (it streams the model and its components), and how long
+// to wait after the game gave one up before asking again (ms).
+const WEAPON_OBJECT_TIMEOUT_MS: u64 = 10_000;
+const WEAPON_OBJECT_RETRY_MS: u64 = 2_000;
 
 // GTA VI native hashes verified in game_scarlett_master.exe (build 1.0.2.1; resolved dynamically at runtime).
 const HASH_SHOOT_IGNORE_ENTITY: u64 = 0xF485_D074_1C58_8BD1;
@@ -68,6 +72,7 @@ const HASH_SHOOT_BASIC: u64 = 0x389F_90D3_7989_AB34;
 const HASH_ATTACH_ENTITY_TO_ENTITY: u64 = 0x54F8_6920_9464_42C7;
 const HASH_DETACH_ENTITY: u64 = 0x4071_352C_9B32_1629;
 const HASH_SET_ENTITY_COLLISION: u64 = 0xF6BA_C473_0990_7DF6;
+const HASH_GET_ENTITY_LOCAL_BOUNDING_BOX: u64 = 0x5BEB_396E_809C_3855;
 
 // Verified EquipComponent lookup (`EquipComponent* (u32 entityId)`) in game_scarlett_master.exe 1.0.2.1.
 const EQUIP_COMPONENT_RVA: u32 = 0x050E_1520;
@@ -230,141 +235,6 @@ fn hand_object_info(equip_comp_fn: usize, ped_ptr: usize) -> Option<(usize, u64)
         let m = engine::model_of(obj);
         (m != 0).then_some((obj, m))
     }
-}
-
-/// Safely resolves an entity's `(CDrawHandler*, rmcDrawable*, grmShaderGroup*)`.
-fn object_drawable_sg(obj_ptr: usize) -> Option<(usize, usize, usize)> {
-    use g_layout::native_mesh as nm;
-    if !readable(obj_ptr + g_layout::ENTITY_DRAWABLE, 8) {
-        return None;
-    }
-    // SAFETY: readability verified above.
-    let dh = unsafe { engine::rd::<usize>(obj_ptr + g_layout::ENTITY_DRAWABLE) };
-    if !readable(dh + nm::DH_DRAWABLE, 8) {
-        return None;
-    }
-    // SAFETY: readability verified above.
-    let drw = unsafe { engine::rd::<usize>(dh + nm::DH_DRAWABLE) };
-    if !readable(drw + nm::DRAWABLE_SHADER_GROUP, 8) {
-        return None;
-    }
-    // SAFETY: readability verified above.
-    let sg = unsafe { engine::rd::<usize>(drw + nm::DRAWABLE_SHADER_GROUP) };
-    if !readable(sg + nm::SG_COUNT, 2) || !readable(sg + nm::SG_SHADERS, 8) {
-        return None;
-    }
-    Some((dh, drw, sg))
-}
-
-/// Mirrors per-instance shader texture views from `src_obj` (live right-hand weapon) onto
-/// `dst_obj` (spawned off-hand weapon) when both share the same model hash and have distinct
-/// `grmShaderGroup` instances. Returns `Some(copied_slots)` once both drawables are ready,
-/// or `None` if a drawable is still initializing.
-fn mirror_weapon_textures(src_obj: usize, dst_obj: usize) -> Option<usize> {
-    use g_layout::native_mesh as nm;
-    if !plausible(src_obj) || !plausible(dst_obj) || src_obj == dst_obj {
-        return Some(0);
-    }
-    // SAFETY: caller verified live `CObject` pointers.
-    let (src_model, dst_model) = unsafe { (engine::model_of(src_obj), engine::model_of(dst_obj)) };
-    if src_model == 0 || src_model != dst_model {
-        return Some(0);
-    }
-
-    let (src_dh, src_drw, src_sg) = object_drawable_sg(src_obj)?;
-    let (dst_dh, dst_drw, dst_sg) = object_drawable_sg(dst_obj)?;
-
-    // Already sharing the exact same shader group instance (no per-instance texture divergence).
-    if src_sg == dst_sg {
-        viper::log!(
-            "dual-wield: texture sync shared sg={src_sg:#x} (src_dh={src_dh:#x} dst_dh={dst_dh:#x} drw={src_drw:#x}/{dst_drw:#x})"
-        );
-        return Some(0);
-    }
-
-    // SAFETY: `object_drawable_sg` verified `SG_SHADERS` and `SG_COUNT` are readable.
-    let (src_arr, src_cnt, dst_arr, dst_cnt) = unsafe {
-        (
-            engine::rd::<usize>(src_sg + nm::SG_SHADERS),
-            engine::rd::<u16>(src_sg + nm::SG_COUNT) as usize,
-            engine::rd::<usize>(dst_sg + nm::SG_SHADERS),
-            engine::rd::<u16>(dst_sg + nm::SG_COUNT) as usize,
-        )
-    };
-    let count = src_cnt.min(dst_cnt).min(64);
-    if count == 0 || !readable(src_arr, count * 8) || !readable(dst_arr, count * 8) {
-        return Some(0);
-    }
-
-    let mut copied = 0usize;
-    for si in 0..count {
-        // SAFETY: shader arrays verified readable for `count * 8` bytes.
-        let (src_sh, dst_sh) = unsafe {
-            (
-                engine::rd::<usize>(src_arr + si * 8),
-                engine::rd::<usize>(dst_arr + si * 8),
-            )
-        };
-        if !readable(src_sh, nm::SHADER_DATA + 8) || !readable(dst_sh, nm::SHADER_DATA + 8) {
-            continue;
-        }
-        // SAFETY: shader headers verified readable.
-        let (src_tpl, dst_tpl, src_data, dst_data) = unsafe {
-            (
-                engine::rd::<usize>(src_sh + nm::SHADER_TEMPLATE),
-                engine::rd::<usize>(dst_sh + nm::SHADER_TEMPLATE),
-                engine::rd::<usize>(src_sh + nm::SHADER_DATA),
-                engine::rd::<usize>(dst_sh + nm::SHADER_DATA),
-            )
-        };
-        if src_tpl != dst_tpl
-            || !readable(src_tpl, 8)
-            || !readable(src_data, 0x20)
-            || !readable(dst_data, 0x20)
-        {
-            continue;
-        }
-        // SAFETY: `src_tpl` verified readable.
-        let eff = unsafe { engine::rd::<usize>(src_tpl) };
-        if !readable(eff, nm::EFFECT_LOCALS + 8) {
-            continue;
-        }
-        // SAFETY: `eff` verified readable.
-        let (lcnt, locals) = unsafe {
-            (
-                (engine::rd::<u8>(eff + nm::EFFECT_LOCAL_COUNT) as usize).min(64),
-                engine::rd::<usize>(eff + nm::EFFECT_LOCALS),
-            )
-        };
-        if lcnt == 0 || !readable(locals, lcnt * 16) {
-            continue;
-        }
-        for li in 0..lcnt {
-            let lp = locals + li * 16;
-            // SAFETY: `locals` verified readable for `lcnt * 16` bytes.
-            let (slot, var_type) = unsafe {
-                (
-                    engine::rd::<u16>(lp + 8),
-                    engine::rd::<u8>(lp + 12),
-                )
-            };
-            // `var_type == 0` is `VAR_TYPE_TEXTURE`.
-            if var_type != 0 {
-                continue;
-            }
-            let src_view = native_mesh::instance_get_texture_view(src_data, slot);
-            let dst_view = native_mesh::instance_get_texture_view(dst_data, slot);
-            if plausible(src_view) && src_view != dst_view {
-                native_mesh::shader_set_texture_by_slot(dst_sh, slot, 0, src_view, 0);
-                copied += 1;
-            }
-        }
-    }
-
-    viper::log!(
-        "dual-wield: mirrored {copied} texture slot(s) across {count} shader(s) (src_sg={src_sg:#x} -> dst_sg={dst_sg:#x})"
-    );
-    Some(copied)
 }
 
 /// Computes the world-space `(position, [bx, by, bz] orthonormal basis)` of the ped's left hand
@@ -671,6 +541,7 @@ struct Natives {
     attach_entity: Option<usize>,
     detach_entity: Option<usize>,
     set_collision: Option<usize>,
+    local_bounds: Option<usize>,
     equip_comp_fn: usize,
 }
 
@@ -683,6 +554,7 @@ impl Natives {
             attach_entity: None,
             detach_entity: None,
             set_collision: None,
+            local_bounds: None,
             equip_comp_fn: 0,
         }
     }
@@ -704,15 +576,17 @@ impl Natives {
         self.attach_entity = find(HASH_ATTACH_ENTITY_TO_ENTITY);
         self.detach_entity = find(HASH_DETACH_ENTITY);
         self.set_collision = find(HASH_SET_ENTITY_COLLISION);
+        self.local_bounds = find(HASH_GET_ENTITY_LOCAL_BOUNDING_BOX);
         self.equip_comp_fn = verify_equip_component().unwrap_or(0);
         viper::log!(
-            "dual-wield v{MOD_VERSION}: resolved shoot_ignore={} shoot_basic={} attach={} detach={} collision={} equip_comp={}",
+            "dual-wield v{MOD_VERSION}: resolved shoot_ignore={} shoot_basic={} attach={} detach={} collision={} equip_comp={} weapon_objects={}",
             self.shoot_ignore.is_some(),
             self.shoot_basic.is_some(),
             self.attach_entity.is_some(),
             self.detach_entity.is_some(),
             self.set_collision.is_some(),
-            self.equip_comp_fn != 0
+            self.equip_comp_fn != 0,
+            weapon_object::supported()
         );
     }
 
@@ -765,6 +639,24 @@ impl Natives {
             return true;
         }
         false
+    }
+
+    /// An entity's bounding box in its own frame, `(min, max)`.
+    fn local_bounds(&mut self, ent: Handle) -> Option<(Vec3, Vec3)> {
+        self.ensure();
+        let handler = self.local_bounds?;
+        #[repr(C, align(16))]
+        struct V([f32; 8]);
+        let mut lo = V([f32::NAN; 8]);
+        let mut hi = V([f32::NAN; 8]);
+        let mut a = Args::new();
+        // ENTITY::_GET_ENTITY_LOCAL_BOUNDING_BOX (entity:2, Vector3* min, Vector3* max).
+        a.handle(ent);
+        a.push_slots(&[&mut lo as *mut V as u64, &mut hi as *mut V as u64]);
+        // SAFETY: the handler writes one vector to each pointer.
+        unsafe { raw::invoke(handler, &a, 0) };
+        let (lo, hi) = (Vec3::new(lo.0[0], lo.0[1], lo.0[2]), Vec3::new(hi.0[0], hi.0[1], hi.0[2]));
+        (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
     }
 
     fn set_entity_collision(&mut self, ent: Handle, enabled: bool) {
@@ -827,21 +719,67 @@ struct OffhandProp {
     ptr: usize,
     slot: u32,
     handle: Handle,
-    model_hash: u64,
+    /// What it was built from ([`State::offhand_key`]).
+    key: u64,
     ped_ptr: usize,
     ped_slot: u32,
     bone_idx: i32,
-    textures_synced: bool,
-    tex_sync_attempts: u8,
     /// Attached with a measured (mirrored) grip, not the fallback profile.
     grip_measured: bool,
     /// Attached parallel to the right gun (aiming), not with the grip.
     aim_attached: bool,
+    /// The barrel tip's distance along the gun's +X (its bounding box), when it is sane.
+    muzzle: Option<f32>,
 }
 
 impl OffhandProp {
     fn is_alive(&self) -> bool {
         Pool::Objects.slot_of(self.ptr) == Some(self.slot)
+    }
+}
+
+/// A weapon-object request in flight.
+#[derive(Clone, Copy)]
+struct PendingGun {
+    request: u32,
+    key: u64,
+    ped_ptr: usize,
+    ped_slot: u32,
+    since_ms: u64,
+}
+
+/// Deletes a weapon object this mod asked the game for (a late or unwanted one).
+fn delete_weapon_object(obj: usize, reason: &str) {
+    if Pool::Objects.slot_of(obj).is_some() {
+        // SAFETY: a live object in the object pool.
+        unsafe { engine::delete_object(obj) };
+        viper::log!("dual-wield: deleted weapon object {obj:#x} ({reason})");
+    }
+}
+
+/// Every weapon muzzle-flash particle effect this looks for.
+const MUZZLE_FX_ALL: &[&str] = &[
+    "weap_muz_pistol",
+    "weap_muz_revolver",
+    "weap_muz_smg",
+    "weap_muz_shotgun",
+    "weap_muz_sniper",
+    "weap_muz_mg",
+    "weap_muz_rifle",
+    "weap_muz_rifle_alt",
+    "weap_muz_rifle_brake",
+];
+
+/// Muzzle-flash particle effects to try, by weapon group (the first one loaded is used), and the
+/// size to play it at.
+fn muzzle_fx_candidates(group: &str) -> (&'static [&'static str], f32) {
+    match group {
+        "Pistol" | "Revolver" | "Stun gun" => (&["weap_muz_pistol", "weap_muz_revolver", "weap_muz_rifle_alt", "weap_muz_rifle"], 0.6),
+        "SMG" => (&["weap_muz_smg", "weap_muz_pistol", "weap_muz_rifle_alt", "weap_muz_rifle"], 0.75),
+        "Shotgun" => (&["weap_muz_shotgun", "weap_muz_rifle", "weap_muz_rifle_alt"], 1.0),
+        "Sniper" => (&["weap_muz_sniper", "weap_muz_rifle_brake", "weap_muz_rifle"], 1.0),
+        "Machine gun" => (&["weap_muz_mg", "weap_muz_rifle", "weap_muz_rifle_alt"], 1.0),
+        _ => (&["weap_muz_rifle", "weap_muz_rifle_alt"], 1.0),
     }
 }
 
@@ -868,7 +806,13 @@ struct State {
     /// The bind-pose left/right hand fix-up, for this ped.
     hand_fix: Option<(usize, Mat3)>,
     offhand_prop: Option<OffhandProp>,
-    weapon_model_cache: BTreeMap<u32, u64>,
+    pending_gun: Option<PendingGun>,
+    /// No new weapon-object request before this time (ms) after the game gave one up.
+    gun_retry_ms: u64,
+    /// Weapon groups whose muzzle-flash choice was logged.
+    fx_logged: Vec<String>,
+    /// Off-hand shots fired (the first few are logged).
+    shots: u32,
     natives: Natives,
     catalog: Vec<WeaponModel>,
     open_groups: Vec<String>,
@@ -897,7 +841,10 @@ impl State {
             grip_sample: None,
             hand_fix: None,
             offhand_prop: None,
-            weapon_model_cache: BTreeMap::new(),
+            pending_gun: None,
+            gun_retry_ms: 0,
+            fx_logged: Vec::new(),
+            shots: 0,
             natives: Natives::new(),
             catalog: Vec::new(),
             open_groups: Vec::new(),
@@ -1084,47 +1031,26 @@ impl State {
         map
     }
 
-    fn despawn_prop(&mut self, g: Option<&Game<'_>>, reason: &str) {
+    fn despawn_prop(&mut self, reason: &str) {
+        // A request still in flight is dropped; its object is deleted when it arrives.
+        self.pending_gun = None;
         let Some(prop) = self.offhand_prop.take() else {
             return;
         };
         if prop.is_alive() {
             self.natives.detach_entity(prop.handle);
-            let deleted = g
-                .and_then(|game| game.entity_from_handle(prop.handle).ok())
-                .is_some_and(|ent| ent.delete().is_ok());
-            if !deleted && prop.is_alive() {
-                // SAFETY: verified live in Pool::Objects with matching generation slot.
-                unsafe { engine::delete_object(prop.ptr) };
-            }
-            viper::log!(
-                "dual-wield: removed off-hand gun prop model={:#x} ({reason})",
-                prop.model_hash
-            );
+            delete_weapon_object(prop.ptr, reason);
         }
     }
 
-    fn resolve_desired_model(&mut self, ped_ptr: usize, held: Weapon) -> Option<(Option<usize>, u64)> {
-        let held_info = hand_object_info(self.natives.equip_comp_fn, ped_ptr);
-        if let Some((_, m)) = held_info {
-            self.weapon_model_cache.insert(held.hash(), m);
+    /// What the off-hand gun is built from: the right-hand gun's model when it copies the held gun,
+    /// else the custom weapon's hash (top bit set).
+    fn offhand_key(active: Weapon, held: Weapon, held_model: u64) -> u64 {
+        if active == held {
+            held_model
+        } else {
+            (1 << 63) | active.hash() as u64
         }
-        if self.mirror_held {
-            return held_info.map(|(ptr, m)| (Some(ptr), m));
-        }
-        if let Some(custom) = self.second_weapon {
-            if let Some(&cached) = self.weapon_model_cache.get(&custom.hash()) {
-                let loaded = engine::lookup_model(cached)
-                    .is_some_and(|info| engine::model_loaded(info.id))
-                    || engine::object_model_in_use(cached).is_some();
-                if loaded {
-                    let src = held_info.and_then(|(p, m)| (m == cached).then_some(p));
-                    return Some((src, cached));
-                }
-            }
-        }
-        // Fallback to the currently drawn right-hand model so the left hand always visibly holds a gun.
-        held_info.map(|(ptr, m)| (Some(ptr), m))
     }
 
     fn active_offhand_weapon(&self, held: Weapon) -> Weapon {
@@ -1139,74 +1065,63 @@ impl State {
 
     fn sync_offhand_prop(&mut self, g: &Game<'_>, me: &Ped<'_>, aiming: bool) {
         if !self.enabled || !self.show_prop {
-            self.despawn_prop(Some(g), "disabled");
+            self.despawn_prop("disabled");
             return;
         }
         if g.cutscene_active() {
-            self.despawn_prop(Some(g), "cutscene");
+            self.despawn_prop("cutscene");
             return;
         }
         if me.death_state().ok() != Some(DeathState::Alive) {
-            self.despawn_prop(Some(g), "not_alive");
+            self.despawn_prop("not_alive");
             return;
         }
         if me.vehicle().ok().flatten().is_some() {
-            self.despawn_prop(Some(g), "in_vehicle");
+            self.despawn_prop("in_vehicle");
             return;
         }
         let Some(held) = me.weapon_in_hand().ok().flatten() else {
-            self.despawn_prop(Some(g), "unarmed");
+            self.despawn_prop("unarmed");
             return;
         };
         self.ensure_catalog(g);
         if !self.is_dual_wieldable_firearm(held) {
-            self.despawn_prop(Some(g), "non_firearm");
+            self.despawn_prop("non_firearm");
             return;
         }
 
         let ped_ent = me.entity();
         let ped_ptr = ped_ent.address();
         let ped_slot = ped_ent.slot();
-        let Some((src_obj, desired_model)) = self.resolve_desired_model(ped_ptr, held) else {
-            self.despawn_prop(Some(g), "holstered");
-            return;
-        };
         // The right-hand gun: its grip is measured once per model and mirrored into the left hand.
         let held_info = hand_object_info(self.natives.equip_comp_fn, ped_ptr);
-        if let Some((rh_obj, rh_model)) = held_info {
-            self.sample_grip(me, rh_obj, rh_model);
-        }
-        let held_model = held_info.map(|(_, m)| m);
+        let Some((rh_obj, rh_model)) = held_info else {
+            self.despawn_prop("holstered");
+            return;
+        };
+        self.sample_grip(me, rh_obj, rh_model);
+        let held_model = Some(rh_model);
 
         let skel = ped_skeleton(me);
         let Some(bone_idx) = skeleton_bone_index(skel, g_layout::native_mesh::BONE_L_HAND) else {
-            self.despawn_prop(Some(g), "no_left_hand_bone");
+            self.despawn_prop("no_left_hand_bone");
             return;
         };
 
-        let active_weapon = self.active_offhand_weapon(held);
+        // A custom off-hand weapon whose info isn't in memory: a copy of the right-hand gun until it is.
+        let active_weapon = Some(self.active_offhand_weapon(held))
+            .filter(|&w| w == held || weapon_object::weapon_loaded(w.hash()))
+            .unwrap_or(held);
+        let key = Self::offhand_key(active_weapon, held, rh_model);
 
-        // Keep existing prop if alive, attached to the same player ped, and matching the desired model.
+        // Keep the existing gun while it is alive, on the same player ped and built from the same gun.
         if let Some(mut prop) = self.offhand_prop {
             if prop.is_alive()
-                && prop.model_hash == desired_model
+                && prop.key == key
                 && prop.ped_ptr == ped_ptr
                 && prop.ped_slot == ped_slot
                 && prop.bone_idx == bone_idx
             {
-                // Mirror per-instance shader textures once both drawables finish initializing.
-                if !prop.textures_synced && prop.tex_sync_attempts < MAX_TEX_SYNC_ATTEMPTS {
-                    prop.tex_sync_attempts = prop.tex_sync_attempts.saturating_add(1);
-                    if let Some(rh_ptr) = src_obj {
-                        if mirror_weapon_textures(rh_ptr, prop.ptr).is_some() {
-                            prop.textures_synced = true;
-                        }
-                    } else {
-                        prop.textures_synced = true;
-                    }
-                    self.offhand_prop = Some(prop);
-                }
-
                 // Attach once; the game then carries the gun with the hand bone every frame. Only a
                 // new measured grip, an alignment change, aiming, or two-handed proximity attaches
                 // it again.
@@ -1258,18 +1173,93 @@ impl State {
                 }
                 return;
             }
-            self.despawn_prop(Some(g), "weapon_or_ped_changed");
+            self.despawn_prop("weapon_or_ped_changed");
         }
 
-        let Ok(ped_h) = ped_ent.handle() else { return };
-        let Ok(spawn_pos) = me.position() else { return };
-        let heading = me.heading().unwrap_or(0.0);
-
-        let Ok(obj) = g.spawn_object(Model::from_hash(desired_model), spawn_pos, heading) else {
+        let now = sys::now_ms();
+        if let Some(p) = self.pending_gun {
+            let mut stale = Vec::new();
+            let outcome = weapon_object::take(p.request, &mut stale);
+            for obj in stale {
+                delete_weapon_object(obj, "late request");
+            }
+            match outcome {
+                None if now.saturating_sub(p.since_ms) < WEAPON_OBJECT_TIMEOUT_MS => return,
+                None => {
+                    viper::log!("dual-wield: weapon object request {} timed out", p.request);
+                    self.pending_gun = None;
+                    self.gun_retry_ms = now + WEAPON_OBJECT_RETRY_MS;
+                    return;
+                }
+                Some(None) => {
+                    viper::log!("dual-wield: the game gave up weapon object request {}", p.request);
+                    self.pending_gun = None;
+                    self.gun_retry_ms = now + WEAPON_OBJECT_RETRY_MS;
+                    return;
+                }
+                Some(Some(obj)) => {
+                    self.pending_gun = None;
+                    if p.key != key || p.ped_ptr != ped_ptr || p.ped_slot != ped_slot {
+                        delete_weapon_object(obj, "weapon or ped changed while it was made");
+                        return;
+                    }
+                    self.attach_new_gun(me, obj, key, bone_idx, active_weapon, held_model, rh_obj, aiming);
+                    return;
+                }
+            }
+        }
+        if now < self.gun_retry_ms {
             return;
+        }
+        let Ok(spawn_pos) = me.position() else { return };
+        let source = if active_weapon == held {
+            match weapon_object::desc_of(rh_obj) {
+                Some(desc) => weapon_object::Source::Desc(desc),
+                None => return,
+            }
+        } else {
+            weapon_object::Source::Weapon(active_weapon.hash())
         };
-        let Ok(obj_h) = obj.handle() else {
-            let _ = obj.delete();
+        // SAFETY: inside the game hook; the description was read from the live right-hand gun now.
+        let result = unsafe { weapon_object::request(source, spawn_pos) };
+        match result {
+            Ok(request) => {
+                self.pending_gun = Some(PendingGun { request, key, ped_ptr, ped_slot, since_ms: now });
+                viper::log!(
+                    "dual-wield: requested off-hand weapon object {request} for {:#x} ({})",
+                    active_weapon.hash(),
+                    match source {
+                        weapon_object::Source::Desc(d) => format!("copy of the held gun, {} components", weapon_object::component_count(d)),
+                        weapon_object::Source::Weapon(_) => String::from("default weapon"),
+                    }
+                );
+            }
+            Err(e) => {
+                viper::log!("dual-wield: no off-hand weapon object for {:#x}: {e:?}", active_weapon.hash());
+                self.gun_retry_ms = now + WEAPON_OBJECT_RETRY_MS;
+            }
+        }
+    }
+
+    /// Attaches a weapon object the game just made to the left hand.
+    #[allow(clippy::too_many_arguments)]
+    fn attach_new_gun(
+        &mut self,
+        me: &Ped<'_>,
+        obj: usize,
+        key: u64,
+        bone_idx: i32,
+        active_weapon: Weapon,
+        held_model: Option<u64>,
+        rh_obj: usize,
+        aiming: bool,
+    ) {
+        let Some(slot) = Pool::Objects.slot_of(obj) else { return };
+        // SAFETY: a live object in the object pool, inside the game hook.
+        let obj_h = Handle(unsafe { engine::script_handle(obj) });
+        let ped_ent = me.entity();
+        let (Ok(ped_h), false) = (ped_ent.handle(), obj_h.is_none()) else {
+            delete_weapon_object(obj, "no script handle");
             return;
         };
 
@@ -1280,19 +1270,17 @@ impl State {
             self.pos_cm[2] - DEFAULT_POS_CM[2],
         ];
         let min_sep = min_aim_separation_for_group(self.weapon_group(active_weapon));
-        let akimbo_init = held_info.and_then(|(rh_obj, _)| {
-            akimbo_pose_for_live_ped(
-                me,
-                rh_obj,
-                base_pos,
-                user_delta,
-                self.rot_deg,
-                base_rot,
-                min_sep,
-                aiming,
-                self.mirror_grip,
-            )
-        });
+        let akimbo_init = akimbo_pose_for_live_ped(
+            me,
+            rh_obj,
+            base_pos,
+            user_delta,
+            self.rot_deg,
+            base_rot,
+            min_sep,
+            aiming,
+            self.mirror_grip,
+        );
         let (init_pos, init_rot, aim_attached) = match akimbo_init {
             Some((p, r)) => (p, r, true),
             None => (base_pos, base_rot, false),
@@ -1300,32 +1288,32 @@ impl State {
 
         self.natives.set_entity_collision(obj_h, false);
         if !self.natives.attach_to_bone(obj_h, ped_h, bone_idx, init_pos, init_rot) {
-            let _ = obj.delete();
+            delete_weapon_object(obj, "attach unavailable");
             return;
         }
 
-        let textures_synced = match src_obj {
-            Some(rh_ptr) => mirror_weapon_textures(rh_ptr, obj.address()).is_some(),
-            None => true,
-        };
-
+        let bounds = self.natives.local_bounds(obj_h);
+        let muzzle = bounds.map(|(_, hi)| hi.x).filter(|x| (0.05..1.6).contains(x));
         self.reattach_needed = false;
         self.offhand_prop = Some(OffhandProp {
-            ptr: obj.address(),
-            slot: obj.slot(),
+            muzzle,
+            ptr: obj,
+            slot,
             handle: obj_h,
-            model_hash: desired_model,
-            ped_ptr,
-            ped_slot,
+            key,
+            ped_ptr: ped_ent.address(),
+            ped_slot: ped_ent.slot(),
             bone_idx,
-            textures_synced,
-            tex_sync_attempts: if textures_synced { MAX_TEX_SYNC_ATTEMPTS } else { 1 },
             grip_measured: measured,
             aim_attached,
         });
+        // SAFETY: a live object.
+        let model = unsafe { engine::model_of(obj) };
         viper::log!(
-            "dual-wield: attached off-hand gun model={:#x} to BONE_L_HAND idx={bone_idx} measured_grip={measured} tex_synced={textures_synced}",
-            desired_model
+            "dual-wield: attached off-hand weapon object {obj:#x} model={model:#x} cweapon={:#x} components={} to BONE_L_HAND idx={bone_idx} measured_grip={measured} bounds={:?}",
+            weapon_object::cweapon_of(obj),
+            weapon_object::desc_of(obj).map_or(0, weapon_object::component_count),
+            bounds.map(|(lo, hi)| [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z]),
         );
     }
 
@@ -1333,7 +1321,7 @@ impl State {
         let Ok(me) = g.player() else {
             self.primed = false;
             self.last_attack_input_ms = 0;
-            self.despawn_prop(Some(g), "no_player");
+            self.despawn_prop("no_player");
             return;
         };
 
@@ -1344,6 +1332,13 @@ impl State {
         let attack_held = is_fire_control_active(g, in_veh.is_some());
         if attack_held {
             self.last_attack_input_ms = now;
+        }
+
+        // Weapon objects of requests that were dropped (holstered, weapon changed) arrive late.
+        if self.pending_gun.is_none() {
+            for obj in weapon_object::take_all() {
+                delete_weapon_object(obj, "dropped request");
+            }
         }
 
         let recent_shot =
@@ -1398,7 +1393,11 @@ impl State {
         }
 
         let weapon = self.active_offhand_weapon(held);
-        let muzzle_len = Self::muzzle_length_for_group(self.weapon_group(weapon));
+        let muzzle_len = self
+            .offhand_prop
+            .filter(|p| p.is_alive())
+            .and_then(|p| p.muzzle)
+            .unwrap_or_else(|| Self::muzzle_length_for_group(self.weapon_group(weapon)));
 
         let Ok(pos) = me.position() else { return };
         let Ok(owner) = me.entity().handle() else { return };
@@ -1441,6 +1440,7 @@ impl State {
             .shoot_bullet(muzzle, target, self.damage(), weapon.hash(), owner, ignore)
         {
             self.last_offhand_shot_ms = now;
+            self.play_muzzle_flash(g, weapon, muzzle_len);
             // Consume the tap grace window when the trigger isn't held so a single tap fires once.
             if !attack_held {
                 self.last_attack_input_ms = 0;
@@ -1452,6 +1452,47 @@ impl State {
                     self.last_fired_ms = after_ms;
                 }
             }
+        }
+    }
+}
+
+impl State {
+    /// Plays the weapon muzzle-flash particle at the off-hand gun's barrel tip (weapon models point
+    /// the barrel along +X; the flash effects fire along their +Y, hence the -90 degree yaw).
+    fn play_muzzle_flash(&mut self, g: &Game<'_>, weapon: Weapon, muzzle_len: f32) {
+        let Some(prop) = self.offhand_prop.filter(|p| p.is_alive()) else { return };
+        let Ok(ent) = g.entity_from_handle(prop.handle) else { return };
+        let group = self.weapon_group(weapon).to_string();
+        self.shots += 1;
+        let loaded: Vec<u32> = g.particle_effects().iter().map(|e| e.hash()).collect();
+        let (candidates, scale) = muzzle_fx_candidates(&group);
+        let fx = candidates
+            .iter()
+            .chain(MUZZLE_FX_ALL)
+            .copied()
+            .find(|n| loaded.binary_search(&ParticleEffect::from_name(n).hash()).is_ok());
+        if !self.fx_logged.contains(&group) {
+            self.fx_logged.push(group.clone());
+            let found: Vec<&str> = MUZZLE_FX_ALL
+                .iter()
+                .copied()
+                .filter(|n| loaded.binary_search(&ParticleEffect::from_name(n).hash()).is_ok())
+                .collect();
+            viper::log!(
+                "dual-wield: muzzle flash for {:#x} ({group}): {fx:?} (of {} loaded effects; muzzle flashes loaded: {found:?})",
+                weapon.hash(),
+                loaded.len()
+            );
+        }
+        let Some(fx) = fx else { return };
+        let opts = EffectOptions {
+            rotation: Vec3::new(0.0, 0.0, -core::f32::consts::FRAC_PI_2),
+            scale,
+            ..EffectOptions::default()
+        };
+        let played = g.play_particle_effect_on(ParticleEffect::from_name(fx), &ent, Vec3::new(muzzle_len, 0.0, 0.0), opts);
+        if self.shots <= 3 || played.is_err() {
+            viper::log!("dual-wield: off-hand shot {}: muzzle flash {fx} on {:#x}: {played:?}", self.shots, prop.ptr);
         }
     }
 }
@@ -1621,7 +1662,7 @@ impl MenuHandler for DualWieldMenu {
                     st.primed = false;
                     st.last_attack_input_ms = 0;
                     if !on {
-                        st.despawn_prop(Some(g), "menu_disabled");
+                        st.despawn_prop("menu_disabled");
                     }
                 }
                 let _ = g.store().set("dual_wield.enabled", on);
@@ -1640,7 +1681,7 @@ impl MenuHandler for DualWieldMenu {
                     let mut st = self.state.borrow_mut();
                     st.show_prop = on;
                     if !on {
-                        st.despawn_prop(Some(g), "show_prop_off");
+                        st.despawn_prop("show_prop_off");
                     }
                 }
                 let _ = g.store().set("dual_wield.show_prop", on);
@@ -1875,8 +1916,8 @@ fn register(m: &mut Mod) {
     });
 
     let s_unload = Rc::clone(&state);
-    m.on_unload(move |g| {
-        s_unload.borrow_mut().despawn_prop(Some(g), "mod_unload");
+    m.on_unload(move |_g| {
+        s_unload.borrow_mut().despawn_prop("mod_unload");
         Ok(())
     });
 
@@ -1888,7 +1929,7 @@ fn register(m: &mut Mod) {
             st.primed = false;
             st.last_attack_input_ms = 0;
             if !st.enabled {
-                st.despawn_prop(Some(g), "hotkey_disabled");
+                st.despawn_prop("hotkey_disabled");
             }
             st.enabled
         };
