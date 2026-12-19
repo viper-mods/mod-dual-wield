@@ -13,8 +13,10 @@
 //! - Every off-hand shot plays the weapon muzzle-flash particle at the off-hand barrel.
 //! - Attaches the off-hand gun to `BONE_L_HAND` once, with the right hand's grip mirrored into the
 //!   left hand (measured live per weapon model; bind-pose left/right fix-up), so the game carries it
-//!   with the hand through every animation. While aiming or shooting it is kept parallel to the
-//!   right-hand gun. `ATTACH_ENTITY_TO_ENTITY` takes its rotation in radians.
+//!   with the hand through every animation. While GTA VI's two-handed hold puts the left hand on the
+//!   right-hand gun, it is attached once more, parallel to the right gun and to its left, and still
+//!   rides the left hand bone. It is never moved by the mod frame to frame.
+//!   `ATTACH_ENTITY_TO_ENTITY` takes its rotation in radians.
 //! - Weapon-class grip profiles (`Auto`, `Pistol`, `SMG`, `Rifle`) when the mirrored grip is off.
 
 #![no_std]
@@ -57,8 +59,6 @@ const CTRL_VEH_GUN_TRIGGER: Control = Control::named("INPUT_VEH_GUN_TRIGGER");
 // their paired off-hand shot, and minimum interval (ms) to suppress any async `last_fired_ms` echo
 // produced by our own `SHOOT_SINGLE_BULLET_BETWEEN_COORDS` call.
 const ATTACK_GRACE_MS: u64 = 180;
-// The off-hand gun keeps aiming with the right one this long after an off-hand shot (ms).
-const AIM_HOLD_AFTER_SHOT_MS: u64 = 350;
 const MIN_OFFHAND_INTERVAL_MS: u64 = 65;
 
 // How long a weapon-object request may take (it streams the model and its components), and how long
@@ -385,9 +385,26 @@ impl Grip {
     }
 }
 
-/// Minimum side-to-side separation (metres) between the right-hand and off-hand guns while
-/// aiming, shooting, or in a two-handed combat stance so both guns stay clearly separated instead
-/// of merging together when GTA VI's animation brings `BONE_L_HAND` onto the right-hand grip.
+// The two-handed hold ends once the grip is this much farther than the separation (metres), so a
+// grip right at the edge doesn't flip between the two attachments.
+const CLASP_EXIT_EXTRA_M: f32 = 0.05;
+// During the hold, attach again only when the hands drift this far from the pose taken (metres,
+// radians): the hold settling in, not every small sway.
+const CLASP_REFIT_M: f32 = 0.06;
+// cos(0.25 rad, about 14 degrees).
+const CLASP_REFIT_COS: f32 = 0.9689;
+
+/// The cosine of the angle between two attachment rotations (pitch, roll, yaw in radians).
+fn rot_delta_cos(a: Vec3, b: Vec3) -> f32 {
+    let rot = |v: Vec3| math::basis_of(Rotation { pitch: v.x, roll: v.y, yaw: v.z });
+    let (ba, bb) = (rot(a), rot(b));
+    let tr = ba[0].dot(bb[0]) + ba[1].dot(bb[1]) + ba[2].dot(bb[2]);
+    (tr - 1.0) * 0.5
+}
+
+/// Side-to-side separation (metres) between the right-hand and off-hand guns while GTA VI's
+/// two-handed hold brings `BONE_L_HAND` onto the right-hand grip, so the guns don't merge. An
+/// off-hand grip closer than this to the right-hand gun counts as that hold.
 fn min_aim_separation_for_group(group: &str) -> f32 {
     match group {
         "Pistol" | "Pistols" | "Handgun" | "Handguns" | "Stun" => 0.28,
@@ -397,12 +414,14 @@ fn min_aim_separation_for_group(group: &str) -> f32 {
 }
 
 /// Computes `(pos_offset_in_lhand, rot_rad_in_lhand)` that places the off-hand gun cleanly to the
-/// shooter's left of `rh_pos` (at `min_sep` metres) and parallel to `rh_basis` whenever `aiming`
-/// is true or GTA VI's two-handed pose brings the unseparated off-hand position closer than
-/// `min_sep` to `rh_pos`.
+/// shooter's left of `rh_pos` (at `min_sep` metres) and parallel to `rh_basis` while GTA VI's
+/// two-handed pose holds the left hand on the right-hand gun: the off-hand grip would sit closer
+/// than `clasp_dist` to `rh_pos`.
 ///
-/// Returns `None` when not aiming and the natural `BONE_L_HAND` grip is already at least `min_sep`
-/// away from the right-hand gun (relaxed idle / walking).
+/// Returns `None` when the left hand is away from the right-hand gun (idle, walking, one-handed
+/// aiming and shooting, ragdoll): the gun then stays in the hand with its normal grip. The pose is a
+/// fixed offset on `BONE_L_HAND`, so while the hands stay together the game carries the gun with
+/// the left hand every frame.
 #[allow(clippy::too_many_arguments)]
 fn compute_akimbo_attach_pose(
     l_hand_pos: Vec3,
@@ -415,12 +434,12 @@ fn compute_akimbo_attach_pose(
     user_rot_deg: [i32; 3],
     static_rot_rad: Vec3,
     min_sep: f32,
-    aiming: bool,
+    clasp_dist: f32,
     mirror_grip: bool,
 ) -> Option<(Vec3, Vec3)> {
     let base_world_pos = l_hand_pos + apply_basis(l_hand_basis, base_local_pos);
     let raw_dist = (base_world_pos - rh_pos).length();
-    if !aiming && raw_dist >= min_sep {
+    if raw_dist >= clasp_dist {
         return None;
     }
 
@@ -479,7 +498,7 @@ fn akimbo_pose_for_live_ped(
     user_rot_deg: [i32; 3],
     static_rot_rad: Vec3,
     min_sep: f32,
-    aiming: bool,
+    clasp_dist: f32,
     mirror_grip: bool,
 ) -> Option<(Vec3, Vec3)> {
     let (l_hand_pos, l_hand_basis) = bone_world_frame(me, g_layout::native_mesh::BONE_L_HAND)?;
@@ -500,7 +519,7 @@ fn akimbo_pose_for_live_ped(
         user_rot_deg,
         static_rot_rad,
         min_sep,
-        aiming,
+        clasp_dist,
         mirror_grip,
     )
 }
@@ -726,8 +745,9 @@ struct OffhandProp {
     bone_idx: i32,
     /// Attached with a measured (mirrored) grip, not the fallback profile.
     grip_measured: bool,
-    /// Attached parallel to the right gun (aiming), not with the grip.
-    aim_attached: bool,
+    /// The fixed hand-space pose `(pos, rot)` it is attached with while the left hand clasps the
+    /// right-hand gun (parallel to it, to its left), not with the grip.
+    clasp_pose: Option<(Vec3, Vec3)>,
     /// The barrel tip's distance along the gun's +X (its bounding box), when it is sane.
     muzzle: Option<f32>,
 }
@@ -1063,7 +1083,7 @@ impl State {
         }
     }
 
-    fn sync_offhand_prop(&mut self, g: &Game<'_>, me: &Ped<'_>, aiming: bool) {
+    fn sync_offhand_prop(&mut self, g: &Game<'_>, me: &Ped<'_>) {
         if !self.enabled || !self.show_prop {
             self.despawn_prop("disabled");
             return;
@@ -1123,8 +1143,8 @@ impl State {
                 && prop.bone_idx == bone_idx
             {
                 // Attach once; the game then carries the gun with the hand bone every frame. Only a
-                // new measured grip, an alignment change, aiming, or two-handed proximity attaches
-                // it again.
+                // new measured grip, an alignment change, or the left hand taking or letting go of
+                // the right-hand gun (GTA VI's two-handed hold) attaches it again.
                 let (pos, rot, measured) = self.grip_pose(active_weapon, held_model);
                 let user_delta = [
                     self.pos_cm[0] - DEFAULT_POS_CM[0],
@@ -1132,29 +1152,44 @@ impl State {
                     self.pos_cm[2] - DEFAULT_POS_CM[2],
                 ];
                 let min_sep = min_aim_separation_for_group(self.weapon_group(active_weapon));
-                let akimbo = held_info.and_then(|(rh_obj, _)| {
-                    akimbo_pose_for_live_ped(
-                        me,
-                        rh_obj,
-                        pos,
-                        user_delta,
-                        self.rot_deg,
-                        rot,
-                        min_sep,
-                        aiming,
-                        self.mirror_grip,
-                    )
-                });
+                let clasp_dist = if prop.clasp_pose.is_some() { min_sep + CLASP_EXIT_EXTRA_M } else { min_sep };
+                let akimbo = akimbo_pose_for_live_ped(
+                    me,
+                    rh_obj,
+                    pos,
+                    user_delta,
+                    self.rot_deg,
+                    rot,
+                    min_sep,
+                    clasp_dist,
+                    self.mirror_grip,
+                );
                 if let (Some((ak_pos, ak_rot)), Ok(ped_h)) = (akimbo, ped_ent.handle()) {
-                    self.natives.attach_to_bone(prop.handle, ped_h, bone_idx, ak_pos, ak_rot);
-                    if !prop.aim_attached {
-                        prop.aim_attached = true;
+                    // The hands hold still relative to each other in the clasp, so the pose taken
+                    // when it starts stays right: attach again only if the hands moved apart since
+                    // (the clasp settling in) or a setting changed.
+                    let refit = match prop.clasp_pose {
+                        None => true,
+                        Some((p0, r0)) => {
+                            (p0 - ak_pos).length() > CLASP_REFIT_M
+                                || rot_delta_cos(r0, ak_rot) < CLASP_REFIT_COS
+                                || self.reattach_needed
+                        }
+                    };
+                    if refit {
+                        self.reattach_needed = false;
+                        self.natives.attach_to_bone(prop.handle, ped_h, bone_idx, ak_pos, ak_rot);
+                        prop.clasp_pose = Some((ak_pos, ak_rot));
                         self.offhand_prop = Some(prop);
+                        viper::log!(
+                            "dual-wield: two-handed hold: off-hand gun attached at pos=({:.3},{:.3},{:.3}) on the left hand",
+                            ak_pos.x, ak_pos.y, ak_pos.z
+                        );
                     }
                     return;
                 }
-                if prop.aim_attached {
-                    prop.aim_attached = false;
+                if prop.clasp_pose.is_some() {
+                    prop.clasp_pose = None;
                     self.reattach_needed = true;
                     self.offhand_prop = Some(prop);
                 }
@@ -1203,7 +1238,7 @@ impl State {
                         delete_weapon_object(obj, "weapon or ped changed while it was made");
                         return;
                     }
-                    self.attach_new_gun(me, obj, key, bone_idx, active_weapon, held_model, rh_obj, aiming);
+                    self.attach_new_gun(me, obj, key, bone_idx, active_weapon, held_model, rh_obj);
                     return;
                 }
             }
@@ -1252,7 +1287,6 @@ impl State {
         active_weapon: Weapon,
         held_model: Option<u64>,
         rh_obj: usize,
-        aiming: bool,
     ) {
         let Some(slot) = Pool::Objects.slot_of(obj) else { return };
         // SAFETY: a live object in the object pool, inside the game hook.
@@ -1270,7 +1304,7 @@ impl State {
             self.pos_cm[2] - DEFAULT_POS_CM[2],
         ];
         let min_sep = min_aim_separation_for_group(self.weapon_group(active_weapon));
-        let akimbo_init = akimbo_pose_for_live_ped(
+        let clasp_pose = akimbo_pose_for_live_ped(
             me,
             rh_obj,
             base_pos,
@@ -1278,13 +1312,10 @@ impl State {
             self.rot_deg,
             base_rot,
             min_sep,
-            aiming,
+            min_sep,
             self.mirror_grip,
         );
-        let (init_pos, init_rot, aim_attached) = match akimbo_init {
-            Some((p, r)) => (p, r, true),
-            None => (base_pos, base_rot, false),
-        };
+        let (init_pos, init_rot) = clasp_pose.unwrap_or((base_pos, base_rot));
 
         self.natives.set_entity_collision(obj_h, false);
         if !self.natives.attach_to_bone(obj_h, ped_h, bone_idx, init_pos, init_rot) {
@@ -1305,7 +1336,7 @@ impl State {
             ped_slot: ped_ent.slot(),
             bone_idx,
             grip_measured: measured,
-            aim_attached,
+            clasp_pose,
         });
         // SAFETY: a live object.
         let model = unsafe { engine::model_of(obj) };
@@ -1341,10 +1372,7 @@ impl State {
             }
         }
 
-        let recent_shot =
-            self.last_offhand_shot_ms != 0 && now.saturating_sub(self.last_offhand_shot_ms) < AIM_HOLD_AFTER_SHOT_MS;
-        let aiming = g.is_aiming() || attack_held || recent_shot;
-        self.sync_offhand_prop(g, &me, aiming);
+        self.sync_offhand_prop(g, &me);
 
         let fired_ms = me.last_fired_ms().unwrap_or(0);
         if !self.primed {
@@ -1991,10 +2019,10 @@ mod tests {
             [0, 0, 0],
             Vec3::new(0.0, 0.0, 0.0),
             min_sep,
-            true,
+            min_sep,
             true,
         )
-        .expect("aiming must return separated akimbo pose");
+        .expect("the two-handed hold must return the separated pose");
 
         // Reconstruct world position of the attached off-hand pistol on BONE_L_HAND:
         let world_pos = l_hand_pos + apply_basis(l_hand_basis, local_pos);
@@ -2032,7 +2060,7 @@ mod tests {
         let ped_right = Vec3::new(1.0, 0.0, 0.0);
         let min_sep = min_aim_separation_for_group("Pistol");
 
-        // 1. Not pressing aim, but hands are still 6 cm apart (two-handed combat-ready stance)
+        // 1. Hands 6 cm apart (two-handed hold, aiming or the post-shot combat stance)
         let close_l_hand = Vec3::new(-0.06, 0.5, 1.2);
         let res = compute_akimbo_attach_pose(
             close_l_hand,
@@ -2045,7 +2073,7 @@ mod tests {
             [0, 0, 0],
             Vec3::new(0.0, 0.0, 0.0),
             min_sep,
-            false,
+            min_sep,
             true,
         );
         assert!(res.is_some(), "two-handed proximity must stay separated");
@@ -2066,7 +2094,7 @@ mod tests {
             [0, 0, 0],
             Vec3::new(0.0, 0.0, 0.0),
             min_sep,
-            false,
+            min_sep,
             true,
         );
         assert!(res_idle.is_none(), "relaxed idle must preserve natural mirrored grip");
@@ -2097,7 +2125,7 @@ mod tests {
             [0, 0, 0],
             Vec3::new(0.0, 0.0, 0.0),
             min_sep,
-            true,
+            min_sep,
             true,
         )
         .unwrap();
@@ -2105,6 +2133,58 @@ mod tests {
         assert!(abs(wp.x - rh_pos.x) < 1e-4);
         assert!(abs((wp.y - rh_pos.y) - 0.39) < 1e-4); // 0.34 + 0.05
         assert!(abs((wp.z - rh_pos.z) - 0.02) < 1e-4);
+    }
+
+    #[test]
+    fn one_handed_aim_and_ragdoll_keep_the_gun_in_the_left_hand() {
+        // jordan23's clip (0.2.11): shooting one-handed with the left arm down, and shooting from
+        // the ground after a ragdoll, put the off-hand gun 28 cm left of the right gun, away from
+        // the left hand. With the hands apart there is no two-handed hold: keep the grip.
+        let rh_pos = Vec3::new(0.3, 0.6, 1.45); // right arm raised, aiming
+        let rh_basis = [
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ];
+        let min_sep = min_aim_separation_for_group("Pistol");
+        for l_hand in [Vec3::new(-0.25, 0.05, 0.85), Vec3::new(-0.1, 0.3, 0.2)] {
+            let res = compute_akimbo_attach_pose(
+                l_hand,
+                ident_basis(),
+                rh_pos,
+                rh_basis,
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.09, 0.03, -0.01),
+                [0, 0, 0],
+                [0, 0, 0],
+                Vec3::new(0.0, 0.0, 0.0),
+                min_sep,
+                min_sep,
+                true,
+            );
+            assert!(res.is_none(), "left hand away from the right gun must keep the grip");
+        }
+        // Hysteresis: a grip just past the separation stays in the hold with the wider exit distance.
+        let edge = Vec3::new(rh_pos.x - min_sep - 0.02, rh_pos.y, rh_pos.z);
+        let args = |clasp: f32| {
+            compute_akimbo_attach_pose(
+                edge, ident_basis(), rh_pos, rh_basis, Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 0.0), [0, 0, 0], [0, 0, 0], Vec3::new(0.0, 0.0, 0.0),
+                min_sep, clasp, true,
+            )
+        };
+        assert!(args(min_sep).is_none());
+        assert!(args(min_sep + CLASP_EXIT_EXTRA_M).is_some());
+    }
+
+    #[test]
+    fn rotation_delta_cosine() {
+        let a = Vec3::new(0.1, -0.4, 1.2);
+        assert!(abs(rot_delta_cos(a, a) - 1.0) < 1e-5);
+        let b = Vec3::new(0.1, -0.4, 1.2 + 0.3);
+        assert!(rot_delta_cos(a, b) < CLASP_REFIT_COS);
+        let c = Vec3::new(0.1, -0.4, 1.2 + 0.1);
+        assert!(rot_delta_cos(a, c) > CLASP_REFIT_COS);
     }
 
     #[test]

@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.2.12-beta.1
+
+- **Fixed: the second gun floated instead of moving with your left hand.** While you aimed or shot,
+  the mod placed the off-hand gun next to your right-hand gun and moved it there again a few times
+  a second, so with your left arm down (one-handed shooting, walking, getting up after a fall) it
+  hung in the air up to half a metre from the hand, and in the two-handed aim it trailed behind.
+  Now the gun is attached to the left hand bone and the game moves it with the hand every frame,
+  through idle, walking, aiming, shooting and ragdolls. Only GTA VI's two-handed hold (the left hand
+  on the right-hand gun) still holds it beside the right gun, so the two don't merge; that pose is
+  set once when the hold starts and then rides the left hand too.
+- Measured on our side: the gun's offset from the left hand stayed within 3 mm over walking,
+  aiming and shooting (0.2.11: up to 57 cm while shooting on the move).
+- Thanks to **jordan23** for the report and the clip.
+
 ## v0.2.11
 
 - **The second gun is now the real gun.** The off-hand gun used to be a bare copy of the weapon's
