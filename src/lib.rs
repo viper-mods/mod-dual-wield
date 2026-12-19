@@ -15,7 +15,9 @@
 //!   left hand (measured live per weapon model; bind-pose left/right fix-up), so the game carries it
 //!   with the hand through every animation. While GTA VI's two-handed hold puts the left hand on the
 //!   right-hand gun, it is attached once more, parallel to the right gun and to its left, and still
-//!   rides the left hand bone. It is never moved by the mod frame to frame.
+//!   rides the left hand bone. It is never moved by the mod frame to frame. The hold is judged on
+//!   the left hand as the game drew it, worked back from the attached gun's own matrix (the
+//!   skeleton buffer's hand can be ~30 cm off from it in the aim).
 //!   `ATTACH_ENTITY_TO_ENTITY` takes its rotation in radians.
 //! - Weapon-class grip profiles (`Auto`, `Pistol`, `SMG`, `Rifle`) when the mirrored grip is off.
 
@@ -388,6 +390,9 @@ impl Grip {
 // The two-handed hold ends once the grip is this much farther than the separation (metres), so a
 // grip right at the edge doesn't flip between the two attachments.
 const CLASP_EXIT_EXTRA_M: f32 = 0.05;
+// How long after an attach the off-hand gun's matrix is read again (ms): the game applies a new
+// attachment on its next frame.
+const ATTACH_SETTLE_MS: u64 = 120;
 // During the hold, attach again only when the hands drift this far from the pose taken (metres,
 // radians): the hold settling in, not every small sway.
 const CLASP_REFIT_M: f32 = 0.06;
@@ -489,9 +494,10 @@ fn compute_akimbo_attach_pose(
     Some((local_pos, local_rot))
 }
 
-/// Live-world wrapper around [`compute_akimbo_attach_pose`].
+/// Live-world wrapper around [`compute_akimbo_attach_pose`], for the left hand at `hand`.
 fn akimbo_pose_for_live_ped(
     me: &Ped<'_>,
+    hand: (Vec3, Mat3),
     rh_obj: usize,
     base_local_pos: Vec3,
     user_delta_cm: [i32; 3],
@@ -501,7 +507,7 @@ fn akimbo_pose_for_live_ped(
     clasp_dist: f32,
     mirror_grip: bool,
 ) -> Option<(Vec3, Vec3)> {
-    let (l_hand_pos, l_hand_basis) = bone_world_frame(me, g_layout::native_mesh::BONE_L_HAND)?;
+    let (l_hand_pos, l_hand_basis) = hand;
     let [ped_right, _, _] = me.basis().ok()?;
     // SAFETY: `rh_obj` is a live CObject from `hand_object_info` (checked against the object pool).
     let (rh_pos, rh_basis) = unsafe { (engine::position(rh_obj), engine::basis(rh_obj)) };
@@ -522,6 +528,32 @@ fn akimbo_pose_for_live_ped(
         clasp_dist,
         mirror_grip,
     )
+}
+
+/// The left hand's world frame `(position, axes)` as the game drew it, worked back from the
+/// attached off-hand gun's own world matrix and the pose `(pos, rot_rad)` it is attached with.
+///
+/// The skeleton buffer that [`bone_world_frame`] reads can be off from the drawn hand: in jordan23's
+/// two-handed aim (0.2.12-beta.1) it put the left hand about 30 cm from the right-hand gun while the
+/// game drew it on that gun (the arm IK), so the hold was missed and the off-hand gun, riding the
+/// drawn hand, sat inside the right one. The attached gun moves with the drawn hand.
+fn hand_frame_from_attached(gun: usize, pose: (Vec3, Vec3)) -> Option<(Vec3, Mat3)> {
+    // SAFETY: `gun` is a live object (checked against the object pool by the caller).
+    let (gp, gw) = unsafe { (engine::position(gun), engine::basis(gun)) };
+    hand_frame_from_gun(gp, gw, pose)
+}
+
+/// The hand frame that puts a gun attached with `pose` at world `(gp, gw)`.
+fn hand_frame_from_gun(gp: Vec3, gw: Mat3, pose: (Vec3, Vec3)) -> Option<(Vec3, Mat3)> {
+    let a = math::basis_of(Rotation { pitch: pose.1.x, roll: pose.1.y, yaw: pose.1.z });
+    // gw[i] = H * a[i] for the hand basis H, so H = gw * a^T: H's column j is sum_i a[i][j] * gw[i].
+    let col = |j: usize| {
+        let c = |v: Vec3| [v.x, v.y, v.z][j];
+        gw[0] * c(a[0]) + gw[1] * c(a[1]) + gw[2] * c(a[2])
+    };
+    let hb = [col(0), col(1), col(2)];
+    let hp = gp - apply_basis(hb, pose.0);
+    (gp.is_finite() && hp.is_finite() && abs(hb[0].length() - 1.0) < 0.05).then_some((hp, hb))
 }
 
 /// Measures the right-hand gun's grip (its pose in right-hand bone space) and mirrors it into
@@ -748,6 +780,9 @@ struct OffhandProp {
     /// The fixed hand-space pose `(pos, rot)` it is attached with while the left hand clasps the
     /// right-hand gun (parallel to it, to its left), not with the grip.
     clasp_pose: Option<(Vec3, Vec3)>,
+    /// The pose `(pos, rot_rad)` it is attached with now, and when it was attached (ms).
+    attached: (Vec3, Vec3),
+    attached_ms: u64,
     /// The barrel tip's distance along the gun's +X (its bounding box), when it is sane.
     muzzle: Option<f32>,
 }
@@ -1151,10 +1186,23 @@ impl State {
                     self.pos_cm[1] - DEFAULT_POS_CM[1],
                     self.pos_cm[2] - DEFAULT_POS_CM[2],
                 ];
+                // The game moves an attached object from the next frame on: until then its matrix
+                // still has the previous attachment.
+                let now = sys::now_ms();
+                if now.saturating_sub(prop.attached_ms) < ATTACH_SETTLE_MS {
+                    return;
+                }
                 let min_sep = min_aim_separation_for_group(self.weapon_group(active_weapon));
                 let clasp_dist = if prop.clasp_pose.is_some() { min_sep + CLASP_EXIT_EXTRA_M } else { min_sep };
+                // The left hand where the game drew it (from the gun riding it), the skeleton's as a fallback.
+                let Some(hand) = hand_frame_from_attached(prop.ptr, prop.attached)
+                    .or_else(|| bone_world_frame(me, g_layout::native_mesh::BONE_L_HAND))
+                else {
+                    return;
+                };
                 let akimbo = akimbo_pose_for_live_ped(
                     me,
+                    hand,
                     rh_obj,
                     pos,
                     user_delta,
@@ -1180,10 +1228,18 @@ impl State {
                         self.reattach_needed = false;
                         self.natives.attach_to_bone(prop.handle, ped_h, bone_idx, ak_pos, ak_rot);
                         prop.clasp_pose = Some((ak_pos, ak_rot));
+                        prop.attached = (ak_pos, ak_rot);
+                        prop.attached_ms = now;
                         self.offhand_prop = Some(prop);
+                        // What the hold was judged on: the guns' distance as drawn, and how far the
+                        // skeleton buffer's left hand is from the drawn one.
+                        // SAFETY: live objects (the prop is alive, `rh_obj` came from the equip component).
+                        let guns = unsafe { (engine::position(prop.ptr) - engine::position(rh_obj)).length() };
+                        let skel_off = bone_world_frame(me, g_layout::native_mesh::BONE_L_HAND)
+                            .map_or(-1.0, |(bp, _)| (bp - hand.0).length());
                         viper::log!(
-                            "dual-wield: two-handed hold: off-hand gun attached at pos=({:.3},{:.3},{:.3}) on the left hand",
-                            ak_pos.x, ak_pos.y, ak_pos.z
+                            "dual-wield: two-handed hold: off-hand gun attached at pos=({:.3},{:.3},{:.3}) on the left hand (guns were {:.3} m apart, skeleton hand off by {:.3} m)",
+                            ak_pos.x, ak_pos.y, ak_pos.z, guns, skel_off
                         );
                     }
                     return;
@@ -1199,6 +1255,8 @@ impl State {
                         self.natives.set_entity_collision(prop.handle, false);
                         self.natives.attach_to_bone(prop.handle, ped_h, bone_idx, pos, rot);
                         prop.grip_measured = measured;
+                        prop.attached = (pos, rot);
+                        prop.attached_ms = now;
                         self.offhand_prop = Some(prop);
                         viper::log!(
                             "dual-wield: re-attached off-hand gun (measured grip={measured}) pos=({:.3},{:.3},{:.3}) rot=({:.1},{:.1},{:.1}) deg",
@@ -1304,17 +1362,20 @@ impl State {
             self.pos_cm[2] - DEFAULT_POS_CM[2],
         ];
         let min_sep = min_aim_separation_for_group(self.weapon_group(active_weapon));
-        let clasp_pose = akimbo_pose_for_live_ped(
-            me,
-            rh_obj,
-            base_pos,
-            user_delta,
-            self.rot_deg,
-            base_rot,
-            min_sep,
-            min_sep,
-            self.mirror_grip,
-        );
+        let clasp_pose = bone_world_frame(me, g_layout::native_mesh::BONE_L_HAND).and_then(|hand| {
+            akimbo_pose_for_live_ped(
+                me,
+                hand,
+                rh_obj,
+                base_pos,
+                user_delta,
+                self.rot_deg,
+                base_rot,
+                min_sep,
+                min_sep,
+                self.mirror_grip,
+            )
+        });
         let (init_pos, init_rot) = clasp_pose.unwrap_or((base_pos, base_rot));
 
         self.natives.set_entity_collision(obj_h, false);
@@ -1337,6 +1398,8 @@ impl State {
             bone_idx,
             grip_measured: measured,
             clasp_pose,
+            attached: (init_pos, init_rot),
+            attached_ms: sys::now_ms(),
         });
         // SAFETY: a live object.
         let model = unsafe { engine::model_of(obj) };
@@ -2175,6 +2238,21 @@ mod tests {
         };
         assert!(args(min_sep).is_none());
         assert!(args(min_sep + CLASP_EXIT_EXTRA_M).is_some());
+    }
+
+    #[test]
+    fn hand_frame_worked_back_from_the_attached_gun() {
+        let hb = math::basis_of(Rotation { pitch: 0.3, roll: -1.2, yaw: 2.1 });
+        let hp = Vec3::new(-2268.2, -5699.6, 4.46);
+        let pose = (Vec3::new(0.082, 0.027, 0.051), Vec3::new(-1.117, -2.422, -2.421));
+        let a = math::basis_of(Rotation { pitch: pose.1.x, roll: pose.1.y, yaw: pose.1.z });
+        let gw = [apply_basis(hb, a[0]), apply_basis(hb, a[1]), apply_basis(hb, a[2])];
+        let gp = hp + apply_basis(hb, pose.0);
+        let (p, b) = hand_frame_from_gun(gp, gw, pose).unwrap();
+        assert!((p - hp).length() < 1e-3);
+        for i in 0..3 {
+            assert!(b[i].dot(hb[i]) > 0.9999);
+        }
     }
 
     #[test]

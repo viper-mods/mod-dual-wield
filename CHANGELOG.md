@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.2.12-beta.2
+
+- **Fixed: the two guns merged into one while aiming.** In GTA VI's two-handed aim the game puts
+  your left hand on the right-hand gun, but the hand position the mod read for it could be about
+  30 cm off, so the mod missed the two-handed hold and the off-hand gun stayed in the left hand,
+  inside your right gun. The mod now works out where the left hand really is from the off-hand
+  gun itself (it rides the hand as the game draws it) and measures the distance between the two
+  guns directly: whenever they come within 28-34 cm (by weapon type), the off-hand gun moves
+  beside your right gun, parallel to it, and stays attached to the left hand.
+- Measured on our side through two-handed aiming, strafing and shooting: the guns stayed 34 cm
+  apart (never closer than 32 cm along their whole length).
+- Thanks to **jordan23** for the clip.
+
 ## v0.2.12-beta.1
 
 - **Fixed: the second gun floated instead of moving with your left hand.** While you aimed or shot,
