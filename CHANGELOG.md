@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.12-beta.4
+
+- **Fixed: off-hand gun going off-angle, snapping to the shoulder, or refitting every 150 ms during two-handed aiming and diving.**
+  - Previously, during GTA VI's two-handed hold (where `BONE_L_HAND` clasps the right-hand grip at 1–3 cm), attaching the off-hand gun to `BONE_L_HAND` with a 28 cm lever arm meant every pitch change, wrist twist, or dive rotated the gun off-angle and forced constant 150 ms re-attaches.
+  - During a two-handed hold, the off-hand gun now attaches **directly to the right-hand weapon entity** (`bone_idx = 0`, pure lateral `+Y` separation, `rot = (0, 0, 0)`), with automatic synchronous verification and a rigid `BONE_R_HAND` fallback. It stays 100% parallel to the right-hand gun at native framerate through aiming up/down, recoil, strafing, and diving, with zero periodic refits and zero shoulder float, and returns cleanly to `BONE_L_HAND` as soon as the left hand lets go.
+- Thanks to **jordan23** for the beta.3 log and feedback.
+
 ## v0.2.12-beta.3
 
 - **Fixed: off-hand gun snapping back toward the shoulder and thrashing off-angle while moving, aiming, or diving.**
