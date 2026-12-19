@@ -372,6 +372,34 @@ struct Grip {
     axes: Mat3,
 }
 
+/// Extracts GTA VI `ATTACH_ENTITY_TO_ENTITY` (`rotationOrder = 2`, `ROT_ZXY` = `Rz * Rx * Ry`)
+/// Euler angles `(pitch, roll, yaw)` in radians from a right-handed orthonormal column basis.
+///
+/// Orthonormalizes the basis first and handles `|pitch| ≈ 90°` gimbal lock cleanly (setting
+/// `roll = 0` and absorbing the remaining spin into `yaw`), avoiding the noisy `atan2(-x.z, z.z)`
+/// roll blow-up when the gun's side axis aligns with `BONE_L_HAND`'s Z axis.
+fn rot_zxy_from_basis(axes: Mat3) -> Option<Vec3> {
+    let x = normalize(axes[0])?;
+    let z = normalize(axes[2] - x * axes[2].dot(x))?;
+    let y = cross(z, x);
+    if y.dot(axes[1]) < 0.9 {
+        return None;
+    }
+    let v = if abs(y.x) + abs(y.y) > 1e-3 {
+        let r = math::rotation_of([x, y, z]);
+        Vec3::new(r.pitch, r.roll, r.yaw)
+    } else {
+        let pitch = if y.z >= 0.0 {
+            core::f32::consts::FRAC_PI_2
+        } else {
+            -core::f32::consts::FRAC_PI_2
+        };
+        let yaw = math::heading_of(Vec3::new(-x.y, x.x, 0.0));
+        Vec3::new(pitch, 0.0, yaw)
+    };
+    v.is_finite().then_some(v)
+}
+
 impl Grip {
     /// Whether two samples agree (1 cm, ~3 degrees): a sample read while the skeleton and the gun
     /// were from different frames doesn't.
@@ -381,23 +409,76 @@ impl Grip {
 
     /// The attachment rotation for `ATTACH_ENTITY_TO_ENTITY`: (pitch, roll, yaw) in radians.
     fn rot_rad(&self) -> Option<Vec3> {
-        let r = math::rotation_of([self.axes[0], self.axes[1], self.axes[2]]);
-        let v = Vec3::new(r.pitch, r.roll, r.yaw);
-        v.is_finite().then_some(v)
+        rot_zxy_from_basis(self.axes)
     }
 }
 
-// The two-handed hold ends once the grip is this much farther than the separation (metres), so a
-// grip right at the edge doesn't flip between the two attachments.
-const CLASP_EXIT_EXTRA_M: f32 = 0.05;
 // How long after an attach the off-hand gun's matrix is read again (ms): the game applies a new
 // attachment on its next frame.
-const ATTACH_SETTLE_MS: u64 = 120;
-// During the hold, attach again only when the hands drift this far from the pose taken (metres,
-// radians): the hold settling in, not every small sway.
-const CLASP_REFIT_M: f32 = 0.06;
-// cos(0.25 rad, about 14 degrees).
-const CLASP_REFIT_COS: f32 = 0.9689;
+const ATTACH_SETTLE_MS: u64 = 100;
+// Consecutive ticks the left-hand grip must stay inside `clasp_enter_m` (or outside
+// `clasp_exit_m`) before switching modes, so single-frame dive/blend spikes never flicker.
+const CLASP_DEBOUNCE_TICKS: u8 = 2;
+// During a real two-handed hold, refit when the left hand shifts by more than 3 cm or rotates by
+// more than ~4 degrees from the pose taken (cos 4 deg = 0.99756), keeping the off-hand gun
+// strictly parallel to the right-hand gun once the hands settle.
+const CLASP_REFIT_M: f32 = 0.03;
+const CLASP_REFIT_COS: f32 = 0.99756;
+
+/// Coarse size class for separation and two-handed clasp thresholds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WeaponClass {
+    Pistol,
+    Smg,
+    Rifle,
+}
+
+impl WeaponClass {
+    /// Classifies a weapon by its catalog group, falling back to its measured local bounding-box
+    /// length (`hi.x - lo.x`, metres) when the catalog reports `"Other"` or an unknown group.
+    fn classify(group: &str, length_x: Option<f32>) -> Self {
+        match group {
+            "Pistol" | "Pistols" | "Handgun" | "Handguns" | "Revolver" | "Stun" | "Stun gun" => {
+                Self::Pistol
+            }
+            "SMG" | "SMGs" | "Machine Pistol" | "Submachine Gun" => Self::Smg,
+            "Rifle" | "Rifles" | "Assault Rifle" | "Shotgun" | "Shotguns" | "Sniper"
+            | "Sniper Rifle" | "Machine gun" | "MG" | "Heavy" => Self::Rifle,
+            _ => match length_x {
+                Some(len) if len < 0.34 => Self::Pistol,
+                Some(len) if len < 0.56 => Self::Smg,
+                _ => Self::Rifle,
+            },
+        }
+    }
+
+    /// Target lateral separation (metres) between the right-hand and off-hand guns during a
+    /// two-handed hold.
+    fn min_aim_separation(self) -> f32 {
+        match self {
+            Self::Pistol => 0.28,
+            Self::Smg => 0.30,
+            Self::Rifle => 0.34,
+        }
+    }
+
+    /// Maximum distance (metres) between the off-hand gun's normal left-hand grip and the
+    /// right-hand gun that counts as entering GTA VI's two-handed hold. Kept strictly below
+    /// `min_aim_separation` so normal walking, diving, and one-handed stances (~0.30-0.35 m apart)
+    /// never falsely trigger a two-handed hold.
+    fn clasp_enter_dist(self) -> f32 {
+        match self {
+            Self::Pistol => 0.20,
+            Self::Smg => 0.23,
+            Self::Rifle => 0.26,
+        }
+    }
+
+    /// Exit distance (metres) for two-handed hold hysteresis (`clasp_enter_dist + 0.06 m`).
+    fn clasp_exit_dist(self) -> f32 {
+        self.clasp_enter_dist() + 0.06
+    }
+}
 
 /// The cosine of the angle between two attachment rotations (pitch, roll, yaw in radians).
 fn rot_delta_cos(a: Vec3, b: Vec3) -> f32 {
@@ -407,26 +488,20 @@ fn rot_delta_cos(a: Vec3, b: Vec3) -> f32 {
     (tr - 1.0) * 0.5
 }
 
-/// Side-to-side separation (metres) between the right-hand and off-hand guns while GTA VI's
-/// two-handed hold brings `BONE_L_HAND` onto the right-hand grip, so the guns don't merge. An
-/// off-hand grip closer than this to the right-hand gun counts as that hold.
+#[cfg(test)]
 fn min_aim_separation_for_group(group: &str) -> f32 {
-    match group {
-        "Pistol" | "Pistols" | "Handgun" | "Handguns" | "Stun" => 0.28,
-        "SMG" | "SMGs" | "Machine Pistol" | "Submachine Gun" => 0.30,
-        _ => 0.34,
-    }
+    WeaponClass::classify(group, None).min_aim_separation()
 }
 
-/// Computes `(pos_offset_in_lhand, rot_rad_in_lhand)` that places the off-hand gun cleanly to the
-/// shooter's left of `rh_pos` (at `min_sep` metres) and parallel to `rh_basis` while GTA VI's
-/// two-handed pose holds the left hand on the right-hand gun: the off-hand grip would sit closer
-/// than `clasp_dist` to `rh_pos`.
+/// Computes `(pos_offset_in_lhand, rot_rad_in_lhand, raw_grip_dist)` that places the off-hand gun
+/// cleanly to the shooter's left of `rh_pos` (at `min_sep` metres) and parallel to `rh_basis` while
+/// GTA VI's two-handed pose holds the left hand on the right-hand gun: the off-hand grip would sit
+/// closer than `clasp_dist` to `rh_pos`.
 ///
-/// Returns `None` when the left hand is away from the right-hand gun (idle, walking, one-handed
-/// aiming and shooting, ragdoll): the gun then stays in the hand with its normal grip. The pose is a
-/// fixed offset on `BONE_L_HAND`, so while the hands stay together the game carries the gun with
-/// the left hand every frame.
+/// Returns `None` when the left hand is away from the right-hand gun (idle, walking, diving,
+/// one-handed aiming and shooting, ragdoll), when the right-hand gun is inverted/rolled sideways
+/// (dive/ragdoll), or when the resulting bone-local offset would pull the gun unrealistically far
+/// from the left hand (e.g. back to the shoulder).
 #[allow(clippy::too_many_arguments)]
 fn compute_akimbo_attach_pose(
     l_hand_pos: Vec3,
@@ -441,14 +516,20 @@ fn compute_akimbo_attach_pose(
     min_sep: f32,
     clasp_dist: f32,
     mirror_grip: bool,
-) -> Option<(Vec3, Vec3)> {
+) -> Option<(Vec3, Vec3, f32)> {
     let base_world_pos = l_hand_pos + apply_basis(l_hand_basis, base_local_pos);
     let raw_dist = (base_world_pos - rh_pos).length();
-    if raw_dist >= clasp_dist {
+    if !raw_dist.is_finite() || raw_dist >= clasp_dist {
         return None;
     }
 
     let gun_fwd = normalize(rh_basis[0])?;
+    let gun_up = normalize(rh_basis[2])?;
+    // Reject inverted/severely rolled right-hand gun poses (dives, tumbles, ragdolls).
+    if gun_up.z < 0.20 {
+        return None;
+    }
+
     let world_up = Vec3::new(0.0, 0.0, 1.0);
     // Right-handed Z-up: `cross(+Z, fwd)` points horizontally to the shooter's LEFT.
     let left_dir = normalize(cross(world_up, gun_fwd)).or_else(|| normalize(ped_right * -1.0))?;
@@ -459,7 +540,9 @@ fn compute_akimbo_attach_pose(
     let sep = (min_sep + dy).max(0.18);
     let desired_world_pos = rh_pos + left_dir * sep + gun_fwd * dx + world_up * dz;
     let local_pos = mat_t_vec(&l_hand_basis, desired_world_pos - l_hand_pos);
-    if !local_pos.is_finite() {
+    // Sanity cap: never allow the offset to push the gun back toward the shoulder/torso.
+    let max_local_offset = sep + clasp_dist + 0.08 + dx.abs() + dz.abs();
+    if !local_pos.is_finite() || local_pos.length() > max_local_offset {
         return None;
     }
 
@@ -491,7 +574,7 @@ fn compute_akimbo_attach_pose(
         static_rot_rad
     };
 
-    Some((local_pos, local_rot))
+    Some((local_pos, local_rot, raw_dist))
 }
 
 /// Live-world wrapper around [`compute_akimbo_attach_pose`], for the left hand at `hand`.
@@ -506,7 +589,7 @@ fn akimbo_pose_for_live_ped(
     min_sep: f32,
     clasp_dist: f32,
     mirror_grip: bool,
-) -> Option<(Vec3, Vec3)> {
+) -> Option<(Vec3, Vec3, f32)> {
     let (l_hand_pos, l_hand_basis) = hand;
     let [ped_right, _, _] = me.basis().ok()?;
     // SAFETY: `rh_obj` is a live CObject from `hand_object_info` (checked against the object pool).
@@ -783,8 +866,12 @@ struct OffhandProp {
     /// The pose `(pos, rot_rad)` it is attached with now, and when it was attached (ms).
     attached: (Vec3, Vec3),
     attached_ms: u64,
+    /// Consecutive ticks asking to enter or exit `clasp_pose` (debounces 1-frame spikes).
+    clasp_pending_ticks: u8,
     /// The barrel tip's distance along the gun's +X (its bounding box), when it is sane.
     muzzle: Option<f32>,
+    /// Full local X length (`hi.x - lo.x`, metres) from the gun's bounding box, for size classing.
+    length_x: Option<f32>,
 }
 
 impl OffhandProp {
@@ -1192,8 +1279,13 @@ impl State {
                 if now.saturating_sub(prop.attached_ms) < ATTACH_SETTLE_MS {
                     return;
                 }
-                let min_sep = min_aim_separation_for_group(self.weapon_group(active_weapon));
-                let clasp_dist = if prop.clasp_pose.is_some() { min_sep + CLASP_EXIT_EXTRA_M } else { min_sep };
+                let wclass = WeaponClass::classify(self.weapon_group(active_weapon), prop.length_x);
+                let min_sep = wclass.min_aim_separation();
+                let clasp_dist = if prop.clasp_pose.is_some() {
+                    wclass.clasp_exit_dist()
+                } else {
+                    wclass.clasp_enter_dist()
+                };
                 // The left hand where the game drew it (from the gun riding it), the skeleton's as a fallback.
                 let Some(hand) = hand_frame_from_attached(prop.ptr, prop.attached)
                     .or_else(|| bone_world_frame(me, g_layout::native_mesh::BONE_L_HAND))
@@ -1212,7 +1304,17 @@ impl State {
                     clasp_dist,
                     self.mirror_grip,
                 );
-                if let (Some((ak_pos, ak_rot)), Ok(ped_h)) = (akimbo, ped_ent.handle()) {
+                if let (Some((ak_pos, ak_rot, raw_dist)), Ok(ped_h)) = (akimbo, ped_ent.handle()) {
+                    // Entering a two-handed hold requires CLASP_DEBOUNCE_TICKS consecutive ticks so
+                    // single-frame animation/dive spikes never rip the gun away from the hand.
+                    if prop.clasp_pose.is_none() {
+                        prop.clasp_pending_ticks = prop.clasp_pending_ticks.saturating_add(1);
+                        if prop.clasp_pending_ticks < CLASP_DEBOUNCE_TICKS {
+                            self.offhand_prop = Some(prop);
+                            return;
+                        }
+                    }
+                    prop.clasp_pending_ticks = 0;
                     // The hands hold still relative to each other in the clasp, so the pose taken
                     // when it starts stays right: attach again only if the hands moved apart since
                     // (the clasp settling in) or a setting changed.
@@ -1231,22 +1333,35 @@ impl State {
                         prop.attached = (ak_pos, ak_rot);
                         prop.attached_ms = now;
                         self.offhand_prop = Some(prop);
-                        // What the hold was judged on: the guns' distance as drawn, and how far the
-                        // skeleton buffer's left hand is from the drawn one.
+                        // What the hold was judged on: the normal grip's distance to the right gun,
+                        // the drawn guns' distance, and how far the skeleton left hand is from the drawn one.
                         // SAFETY: live objects (the prop is alive, `rh_obj` came from the equip component).
                         let guns = unsafe { (engine::position(prop.ptr) - engine::position(rh_obj)).length() };
                         let skel_off = bone_world_frame(me, g_layout::native_mesh::BONE_L_HAND)
                             .map_or(-1.0, |(bp, _)| (bp - hand.0).length());
                         viper::log!(
-                            "dual-wield: two-handed hold: off-hand gun attached at pos=({:.3},{:.3},{:.3}) on the left hand (guns were {:.3} m apart, skeleton hand off by {:.3} m)",
-                            ak_pos.x, ak_pos.y, ak_pos.z, guns, skel_off
+                            "dual-wield: two-handed hold ({wclass:?}): off-hand gun attached at pos=({:.3},{:.3},{:.3}) rot=({:.1},{:.1},{:.1}) deg (grip_dist={:.3} m, guns={:.3} m, skel_off={:.3} m)",
+                            ak_pos.x, ak_pos.y, ak_pos.z,
+                            ak_rot.x.to_degrees(), ak_rot.y.to_degrees(), ak_rot.z.to_degrees(),
+                            raw_dist, guns, skel_off
                         );
+                    } else {
+                        self.offhand_prop = Some(prop);
                     }
                     return;
                 }
                 if prop.clasp_pose.is_some() {
+                    prop.clasp_pending_ticks = prop.clasp_pending_ticks.saturating_add(1);
+                    if prop.clasp_pending_ticks < CLASP_DEBOUNCE_TICKS {
+                        self.offhand_prop = Some(prop);
+                        return;
+                    }
+                    prop.clasp_pending_ticks = 0;
                     prop.clasp_pose = None;
                     self.reattach_needed = true;
+                    self.offhand_prop = Some(prop);
+                } else if prop.clasp_pending_ticks != 0 {
+                    prop.clasp_pending_ticks = 0;
                     self.offhand_prop = Some(prop);
                 }
                 if self.reattach_needed || measured != prop.grip_measured {
@@ -1355,27 +1470,36 @@ impl State {
             return;
         };
 
+        let bounds = self.natives.local_bounds(obj_h);
+        let muzzle = bounds.map(|(_, hi)| hi.x).filter(|x| (0.05..1.6).contains(x));
+        let length_x = bounds
+            .map(|(lo, hi)| hi.x - lo.x)
+            .filter(|x| (0.08..2.0).contains(x));
+
         let (base_pos, base_rot, measured) = self.grip_pose(active_weapon, held_model);
         let user_delta = [
             self.pos_cm[0] - DEFAULT_POS_CM[0],
             self.pos_cm[1] - DEFAULT_POS_CM[1],
             self.pos_cm[2] - DEFAULT_POS_CM[2],
         ];
-        let min_sep = min_aim_separation_for_group(self.weapon_group(active_weapon));
-        let clasp_pose = bone_world_frame(me, g_layout::native_mesh::BONE_L_HAND).and_then(|hand| {
-            akimbo_pose_for_live_ped(
-                me,
-                hand,
-                rh_obj,
-                base_pos,
-                user_delta,
-                self.rot_deg,
-                base_rot,
-                min_sep,
-                min_sep,
-                self.mirror_grip,
-            )
-        });
+        let wclass = WeaponClass::classify(self.weapon_group(active_weapon), length_x);
+        let min_sep = wclass.min_aim_separation();
+        let clasp_pose = bone_world_frame(me, g_layout::native_mesh::BONE_L_HAND)
+            .and_then(|hand| {
+                akimbo_pose_for_live_ped(
+                    me,
+                    hand,
+                    rh_obj,
+                    base_pos,
+                    user_delta,
+                    self.rot_deg,
+                    base_rot,
+                    min_sep,
+                    wclass.clasp_enter_dist(),
+                    self.mirror_grip,
+                )
+            })
+            .map(|(p, r, _)| (p, r));
         let (init_pos, init_rot) = clasp_pose.unwrap_or((base_pos, base_rot));
 
         self.natives.set_entity_collision(obj_h, false);
@@ -1384,11 +1508,10 @@ impl State {
             return;
         }
 
-        let bounds = self.natives.local_bounds(obj_h);
-        let muzzle = bounds.map(|(_, hi)| hi.x).filter(|x| (0.05..1.6).contains(x));
         self.reattach_needed = false;
         self.offhand_prop = Some(OffhandProp {
             muzzle,
+            length_x,
             ptr: obj,
             slot,
             handle: obj_h,
@@ -1400,6 +1523,7 @@ impl State {
             clasp_pose,
             attached: (init_pos, init_rot),
             attached_ms: sys::now_ms(),
+            clasp_pending_ticks: 0,
         });
         // SAFETY: a live object.
         let model = unsafe { engine::model_of(obj) };
@@ -2070,8 +2194,9 @@ mod tests {
         let base_local_pos = Vec3::new(0.149, 0.054, 0.045);
         let ped_right = Vec3::new(1.0, 0.0, 0.0);
         let min_sep = min_aim_separation_for_group("Pistol");
+        let clasp_enter = WeaponClass::Pistol.clasp_enter_dist();
 
-        let (local_pos, local_rot) = compute_akimbo_attach_pose(
+        let (local_pos, local_rot, raw_dist) = compute_akimbo_attach_pose(
             l_hand_pos,
             l_hand_basis,
             rh_pos,
@@ -2082,10 +2207,11 @@ mod tests {
             [0, 0, 0],
             Vec3::new(0.0, 0.0, 0.0),
             min_sep,
-            min_sep,
+            clasp_enter,
             true,
         )
         .expect("the two-handed hold must return the separated pose");
+        assert!(raw_dist < clasp_enter);
 
         // Reconstruct world position of the attached off-hand pistol on BONE_L_HAND:
         let world_pos = l_hand_pos + apply_basis(l_hand_basis, local_pos);
@@ -2121,7 +2247,8 @@ mod tests {
         ];
         let l_hand_basis = ident_basis();
         let ped_right = Vec3::new(1.0, 0.0, 0.0);
-        let min_sep = min_aim_separation_for_group("Pistol");
+        let min_sep = WeaponClass::Pistol.min_aim_separation();
+        let clasp_enter = WeaponClass::Pistol.clasp_enter_dist();
 
         // 1. Hands 6 cm apart (two-handed hold, aiming or the post-shot combat stance)
         let close_l_hand = Vec3::new(-0.06, 0.5, 1.2);
@@ -2136,11 +2263,11 @@ mod tests {
             [0, 0, 0],
             Vec3::new(0.0, 0.0, 0.0),
             min_sep,
-            min_sep,
+            clasp_enter,
             true,
         );
         assert!(res.is_some(), "two-handed proximity must stay separated");
-        let (lp, _) = res.unwrap();
+        let (lp, _, _) = res.unwrap();
         let wp = close_l_hand + apply_basis(l_hand_basis, lp);
         assert!(abs((wp - rh_pos).length() - min_sep) < 1e-4);
 
@@ -2157,7 +2284,7 @@ mod tests {
             [0, 0, 0],
             Vec3::new(0.0, 0.0, 0.0),
             min_sep,
-            min_sep,
+            clasp_enter,
             true,
         );
         assert!(res_idle.is_none(), "relaxed idle must preserve natural mirrored grip");
@@ -2171,13 +2298,14 @@ mod tests {
             Vec3::new(0.0, 1.0, 0.0),
             Vec3::new(0.0, 0.0, 1.0),
         ];
-        let l_hand_pos = Vec3::new(1.25, 2.02, 3.0); // left hand forward on rifle forend
+        let l_hand_pos = Vec3::new(1.24, 2.02, 3.0); // left hand forward on rifle forend (~0.241 m)
         let l_hand_basis = ident_basis();
-        let min_sep = min_aim_separation_for_group("Rifle");
+        let min_sep = WeaponClass::Rifle.min_aim_separation();
+        let clasp_enter = WeaponClass::Rifle.clasp_enter_dist();
         assert!(abs(min_sep - 0.34) < 1e-5);
 
         // User adds +5 cm lateral separation and +2 cm height delta
-        let (lp, _) = compute_akimbo_attach_pose(
+        let (lp, _, _) = compute_akimbo_attach_pose(
             l_hand_pos,
             l_hand_basis,
             rh_pos,
@@ -2188,7 +2316,7 @@ mod tests {
             [0, 0, 0],
             Vec3::new(0.0, 0.0, 0.0),
             min_sep,
-            min_sep,
+            clasp_enter,
             true,
         )
         .unwrap();
@@ -2209,7 +2337,9 @@ mod tests {
             Vec3::new(-1.0, 0.0, 0.0),
             Vec3::new(0.0, 0.0, 1.0),
         ];
-        let min_sep = min_aim_separation_for_group("Pistol");
+        let min_sep = WeaponClass::Pistol.min_aim_separation();
+        let clasp_enter = WeaponClass::Pistol.clasp_enter_dist();
+        let clasp_exit = WeaponClass::Pistol.clasp_exit_dist();
         for l_hand in [Vec3::new(-0.25, 0.05, 0.85), Vec3::new(-0.1, 0.3, 0.2)] {
             let res = compute_akimbo_attach_pose(
                 l_hand,
@@ -2222,13 +2352,14 @@ mod tests {
                 [0, 0, 0],
                 Vec3::new(0.0, 0.0, 0.0),
                 min_sep,
-                min_sep,
+                clasp_enter,
                 true,
             );
             assert!(res.is_none(), "left hand away from the right gun must keep the grip");
         }
-        // Hysteresis: a grip just past the separation stays in the hold with the wider exit distance.
-        let edge = Vec3::new(rh_pos.x - min_sep - 0.02, rh_pos.y, rh_pos.z);
+        // Hysteresis: a grip between clasp_enter (0.20 m) and clasp_exit (0.26 m) does NOT enter
+        // a hold, but DOES stay in an active hold until it passes clasp_exit.
+        let edge = Vec3::new(rh_pos.x - clasp_enter - 0.03, rh_pos.y, rh_pos.z);
         let args = |clasp: f32| {
             compute_akimbo_attach_pose(
                 edge, ident_basis(), rh_pos, rh_basis, Vec3::new(1.0, 0.0, 0.0),
@@ -2236,8 +2367,88 @@ mod tests {
                 min_sep, clasp, true,
             )
         };
-        assert!(args(min_sep).is_none());
-        assert!(args(min_sep + CLASP_EXIT_EXTRA_M).is_some());
+        assert!(args(clasp_enter).is_none());
+        assert!(args(clasp_exit).is_some());
+    }
+
+    #[test]
+    fn weapon_class_uses_bounds_when_catalog_group_is_other() {
+        // jordan23's pistol 0x362c337e had catalog group "Other" and bounds X [-0.065..0.157] (0.222 m).
+        let cls = WeaponClass::classify("Other", Some(0.1572015 - (-0.06482206)));
+        assert_eq!(cls, WeaponClass::Pistol);
+        assert!(abs(cls.clasp_enter_dist() - 0.20) < 1e-5);
+        assert!(abs(cls.clasp_exit_dist() - 0.26) < 1e-5);
+        assert!(abs(cls.min_aim_separation() - 0.28) < 1e-5);
+
+        assert_eq!(WeaponClass::classify("Other", Some(0.42)), WeaponClass::Smg);
+        assert_eq!(WeaponClass::classify("Other", Some(0.75)), WeaponClass::Rifle);
+        assert_eq!(WeaponClass::classify("Pistol", Some(0.80)), WeaponClass::Pistol);
+    }
+
+    #[test]
+    fn normal_stance_and_diving_never_trigger_shoulder_offset_thrashing() {
+        // Exact distances from jordan23's 0.2.12-beta.2 log (0.306-0.345 m apart): must NOT enter
+        // two-handed hold for a pistol, nor when diving/rolled sideways.
+        let rh_pos = Vec3::new(0.0, 0.0, 1.3);
+        let rh_basis = [
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ];
+        let cls = WeaponClass::classify("Other", Some(0.222));
+        for dist in [0.306f32, 0.322, 0.338, 0.345] {
+            let l_hand = Vec3::new(-dist, 0.0, 1.3);
+            let res = compute_akimbo_attach_pose(
+                l_hand, ident_basis(), rh_pos, rh_basis, Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 0.0), [0, 0, 0], [0, 0, 0], Vec3::new(0.0, 0.0, 0.0),
+                cls.min_aim_separation(), cls.clasp_enter_dist(), true,
+            );
+            assert!(res.is_none(), "guns {dist}m apart must NOT falsely trigger two-handed hold");
+        }
+
+        // Diving / sideways-rolled right-hand gun (gun_up.z < 0.20): must keep natural left-hand grip
+        // even if hands transiently pass within 10 cm of each other.
+        let dive_rh_basis = [
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0), // gun rolled 90 deg on its side (up.z == 0)
+        ];
+        let res_dive = compute_akimbo_attach_pose(
+            Vec3::new(-0.08, 0.0, 1.3), ident_basis(), rh_pos, dive_rh_basis,
+            Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0), [0, 0, 0], [0, 0, 0],
+            Vec3::new(0.0, 0.0, 0.0), cls.min_aim_separation(), cls.clasp_enter_dist(), true,
+        );
+        assert!(res_dive.is_none(), "diving / rolled gun must stay in the left hand");
+    }
+
+    #[test]
+    fn rot_zxy_from_basis_round_trips_general_and_gimbal_lock() {
+        // 1. General rotations + jordan23's exact measured grip
+        let x = normalize(Vec3::new(0.96, 0.05, 0.29)).unwrap();
+        let z0 = Vec3::new(0.05, 0.94, -0.33);
+        let z = normalize(z0 - x * z0.dot(x)).unwrap();
+        let y = cross(z, x);
+        let rot = rot_zxy_from_basis([x, y, z]).unwrap();
+        let back = math::basis_of(Rotation { pitch: rot.x, roll: rot.y, yaw: rot.z });
+        assert!(back[0].dot(x) > 0.9999);
+        assert!(back[1].dot(y) > 0.9999);
+        assert!(back[2].dot(z) > 0.9999);
+
+        // 2. Exact and slightly-perturbed gimbal lock (|pitch| == 90 deg, y along +-Z):
+        // must reconstruct the exact basis without noisy roll blow-up.
+        for &(sy, cy) in &[(0.0f32, 1.0f32), (1.0, 0.0), (-0.6, 0.8), (0.70710678, -0.70710678)] {
+            for &sign in &[-1.0f32, 1.0f32] {
+                let gx = normalize(Vec3::new(cy, sy, 1e-5)).unwrap();
+                let gy = normalize(Vec3::new(0.0, 0.0, sign)).unwrap();
+                let gz = normalize(cross(gx, gy)).unwrap();
+                let gy = cross(gz, gx);
+                let r = rot_zxy_from_basis([gx, gy, gz]).unwrap();
+                let rb = math::basis_of(Rotation { pitch: r.x, roll: r.y, yaw: r.z });
+                assert!(rb[0].dot(gx) > 0.9999, "gimbal lock x mismatch: {rb:?} vs {gx:?}");
+                assert!(rb[1].dot(gy) > 0.9999, "gimbal lock y mismatch: {rb:?} vs {gy:?}");
+                assert!(rb[2].dot(gz) > 0.9999, "gimbal lock z mismatch: {rb:?} vs {gz:?}");
+            }
+        }
     }
 
     #[test]
@@ -2259,9 +2470,10 @@ mod tests {
     fn rotation_delta_cosine() {
         let a = Vec3::new(0.1, -0.4, 1.2);
         assert!(abs(rot_delta_cos(a, a) - 1.0) < 1e-5);
-        let b = Vec3::new(0.1, -0.4, 1.2 + 0.3);
+        // 6 deg (> 4 deg CLASP_REFIT_COS) must trigger refit; 2 deg must not.
+        let b = Vec3::new(0.1, -0.4, 1.2 + 6.0f32.to_radians());
         assert!(rot_delta_cos(a, b) < CLASP_REFIT_COS);
-        let c = Vec3::new(0.1, -0.4, 1.2 + 0.1);
+        let c = Vec3::new(0.1, -0.4, 1.2 + 2.0f32.to_radians());
         assert!(rot_delta_cos(a, c) > CLASP_REFIT_COS);
     }
 

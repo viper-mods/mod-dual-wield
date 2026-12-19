@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.12-beta.3
+
+- **Fixed: off-hand gun snapping back toward the shoulder and thrashing off-angle while moving, aiming, or diving.**
+  - Previously, the two-handed hold triggered whenever the two guns were closer than the target separation (`0.34 m` for weapons whose catalog group was `"Other"`, including 22 cm pistols). Normal walking, diving, and one-handed stances naturally bring the hands within `0.31–0.34 m`, causing repeated false two-handed holds every 150–300 ms with large bone-local offsets (up to 55 cm back toward the shoulder) and off-angle swings.
+  - Weapons with unknown/`"Other"` catalog groups are now classified by their measured bounding-box length (`< 0.34 m` Pistol, `< 0.56 m` SMG, else Rifle).
+  - Two-handed hold entry/exit thresholds (`0.20 / 0.26 m` Pistol, `0.23 / 0.29 m` SMG, `0.26 / 0.32 m` Rifle) are now strictly below the akimbo separation, debounced over 2 ticks, guarded against diving/rolled gun poses (`gun_up.z < 0.20`), and capped against shoulder-length offsets.
+  - Tightened in-hold refit tolerance to `3 cm / 4°` and added gimbal-lock-safe `ROT_ZXY` Euler extraction so the off-hand gun stays strictly parallel to the right-hand gun.
+- Thanks to **jordan23** for the logs and dive report.
+
 ## v0.2.12-beta.2
 
 - **Fixed: the two guns merged into one while aiming.** In GTA VI's two-handed aim the game puts
