@@ -25,6 +25,7 @@
 
 extern crate alloc;
 
+mod arm_ik;
 mod weapon_object;
 
 use alloc::collections::BTreeMap;
@@ -58,10 +59,14 @@ const CTRL_VEH_PASSENGER_ATTACK: Control = Control::named("INPUT_VEH_PASSENGER_A
 const CTRL_VEH_GUN_TRIGGER: Control = Control::named("INPUT_VEH_GUN_TRIGGER");
 
 // Grace window (ms) after the last observed fire-trigger press so brief semi-auto taps still fire
-// their paired off-hand shot, and minimum interval (ms) to suppress any async `last_fired_ms` echo
-// produced by our own `SHOOT_SINGLE_BULLET_BETWEEN_COORDS` call.
-const ATTACK_GRACE_MS: u64 = 180;
+// their paired off-hand shot, minimum interval (ms) to suppress any async `last_fired_ms` echo
+// produced by our own `SHOOT_SINGLE_BULLET_BETWEEN_COORDS` call, and alternating-fire delay (ms).
+const ATTACK_GRACE_MS: u64 = 300;
 const MIN_OFFHAND_INTERVAL_MS: u64 = 65;
+const SELF_ECHO_WINDOW_MS: u64 = 150;
+const ALTERNATING_DELAY_MS: u64 = 75;
+const POST_SHOT_AIM_HOLD_MS: u64 = 1_200;
+const PAD_TRIGGER_THRESHOLD: u8 = 38;
 
 // How long a weapon-object request may take (it streams the model and its components), and how long
 // to wait after the game gave one up before asking again (ms).
@@ -94,12 +99,14 @@ const PAGE_ALIGN: u32 = 3;
 
 const ROW_ENABLE: usize = 0;
 const ROW_SHOW_PROP: usize = 1;
-const ROW_AIM_TRACKING: usize = 2;
-const ROW_MIRROR: usize = 3;
-const ROW_PICK_WEAPON: usize = 4;
-const ROW_DAMAGE: usize = 5;
-const ROW_ALIGN: usize = 6;
-const ROW_GIVE_SECOND: usize = 7;
+const ROW_LEFT_ARM_IK: usize = 2;
+const ROW_FIRE_MODE: usize = 3;
+const ROW_AIM_TRACKING: usize = 4;
+const ROW_MIRROR: usize = 5;
+const ROW_PICK_WEAPON: usize = 6;
+const ROW_DAMAGE: usize = 7;
+const ROW_ALIGN: usize = 8;
+const ROW_GIVE_SECOND: usize = 9;
 
 const ROW_ALIGN_PROFILE: usize = 0;
 const ROW_ALIGN_X: usize = 1;
@@ -169,8 +176,11 @@ fn control_active(g: &Game<'_>, c: Control) -> bool {
     controls::pressed(g, c) || controls::just_pressed(g, c) || controls::value(g, c) > 0.15
 }
 
-fn is_fire_control_active(g: &Game<'_>, in_vehicle: bool) -> bool {
-    if control_active(g, controls::ATTACK) || control_active(g, CTRL_ATTACK2) {
+fn is_fire_control_active(g: &Game<'_>, in_vehicle: bool, now_ms: u64) -> bool {
+    if control_active(g, controls::ATTACK)
+        || control_active(g, CTRL_ATTACK2)
+        || viper_rt::pad::read_game_pad(now_ms).right_trigger >= PAD_TRIGGER_THRESHOLD
+    {
         return true;
     }
     if in_vehicle {
@@ -180,6 +190,42 @@ fn is_fire_control_active(g: &Game<'_>, in_vehicle: bool) -> bool {
             || control_active(g, CTRL_VEH_GUN_TRIGGER);
     }
     false
+}
+
+fn is_aim_control_active(g: &Game<'_>, now_ms: u64) -> bool {
+    g.is_aiming()
+        || control_active(g, controls::AIM)
+        || viper_rt::pad::read_game_pad(now_ms).left_trigger >= PAD_TRIGGER_THRESHOLD
+}
+
+/// Decides whether a `last_fired_ms` change represents a real right-hand player shot (and not an
+/// async echo from our own `SHOOT_SINGLE_BULLET_BETWEEN_COORDS` call).
+///
+/// Accepts the shot if the fire trigger is held / recently tapped, if the right-hand clip count
+/// decreased (impossible for `SHOOT_SINGLE_BULLET_BETWEEN_COORDS`), or if enough time
+/// (`SELF_ECHO_WINDOW_MS`) has passed since our last off-hand shot that no 1-frame echo can exist.
+fn should_accept_fired_edge(
+    fired_ms: u32,
+    last_fired_ms: u32,
+    now_ms: u64,
+    last_offhand_shot_ms: u64,
+    attack_held: bool,
+    within_grace: bool,
+    clip_decreased: bool,
+) -> bool {
+    if fired_ms == 0 || fired_ms == last_fired_ms {
+        return false;
+    }
+    if last_offhand_shot_ms != 0
+        && now_ms.saturating_sub(last_offhand_shot_ms) < MIN_OFFHAND_INTERVAL_MS
+    {
+        return false;
+    }
+    attack_held
+        || within_grace
+        || clip_decreased
+        || last_offhand_shot_ms == 0
+        || now_ms.saturating_sub(last_offhand_shot_ms) >= SELF_ECHO_WINDOW_MS
 }
 
 fn verify_equip_component() -> Option<usize> {
@@ -401,10 +447,10 @@ fn rot_zxy_from_basis(axes: Mat3) -> Option<Vec3> {
 }
 
 impl Grip {
-    /// Whether two samples agree (1 cm, ~3 degrees): a sample read while the skeleton and the gun
-    /// were from different frames doesn't.
+    /// Whether two samples agree (2.5 cm, ~7 degrees): a sample read while the skeleton and the gun
+    /// were from different frames doesn't, while minor breathing/walking sway still locks in fast.
     fn close_to(&self, o: &Grip) -> bool {
-        (self.pos - o.pos).length() < 0.01 && (0..3).all(|i| self.axes[i].dot(o.axes[i]) > 0.9985)
+        (self.pos - o.pos).length() < 0.025 && (0..3).all(|i| self.axes[i].dot(o.axes[i]) > 0.992)
     }
 
     /// The attachment rotation for `ATTACH_ENTITY_TO_ENTITY`: (pitch, roll, yaw) in radians.
@@ -879,6 +925,8 @@ fn muzzle_fx_candidates(group: &str) -> (&'static [&'static str], f32) {
 struct State {
     enabled: bool,
     show_prop: bool,
+    left_arm_ik: bool,
+    alternating_fire: bool,
     mirror_grip: bool,
     mirror_held: bool,
     second_weapon: Option<Weapon>,
@@ -889,9 +937,13 @@ struct State {
     reattach_needed: bool,
     menu_open: bool,
     last_fired_ms: u32,
+    last_clip: Option<u32>,
     last_offhand_shot_ms: u64,
     last_attack_input_ms: u64,
+    last_aim_or_shot_ms: u64,
+    pending_offhand_shot_ms: Option<u64>,
     primed: bool,
+    arm_ik: arm_ik::LeftArmIk,
     /// Measured mirrored grips, by the right-hand gun's model.
     grip_cache: BTreeMap<u64, Grip>,
     /// The last grip sample `(model, grip)`, kept until a second one agrees with it.
@@ -917,6 +969,8 @@ impl State {
         Self {
             enabled: false,
             show_prop: true,
+            left_arm_ik: true,
+            alternating_fire: true,
             mirror_grip: true,
             mirror_held: true,
             second_weapon: None,
@@ -927,9 +981,13 @@ impl State {
             reattach_needed: false,
             menu_open: false,
             last_fired_ms: 0,
+            last_clip: None,
             last_offhand_shot_ms: 0,
             last_attack_input_ms: 0,
+            last_aim_or_shot_ms: 0,
+            pending_offhand_shot_ms: None,
             primed: false,
+            arm_ik: arm_ik::LeftArmIk::new(),
             grip_cache: BTreeMap::new(),
             grip_sample: None,
             hand_fix: None,
@@ -1127,6 +1185,8 @@ impl State {
     fn despawn_prop(&mut self, reason: &str) {
         // A request still in flight is dropped; its object is deleted when it arrives.
         self.pending_gun = None;
+        self.pending_offhand_shot_ms = None;
+        self.arm_ik.reset();
         let Some(prop) = self.offhand_prop.take() else {
             return;
         };
@@ -1232,97 +1292,107 @@ impl State {
                 }
                 let wclass = WeaponClass::classify(self.weapon_group(active_weapon), prop.length_x);
                 let min_sep = wclass.min_aim_separation();
-                let clasp_dist = if prop.clasp_parent.is_some() {
-                    wclass.clasp_exit_dist()
-                } else {
-                    wclass.clasp_enter_dist()
-                };
-                // SAFETY: `rh_obj` is a live CObject from `hand_object_info` (checked against the object pool).
-                let (rh_pos, rh_basis) = unsafe { (engine::position(rh_obj), engine::basis(rh_obj)) };
-                if !rh_pos.is_finite() {
-                    return;
-                }
-                // While on BONE_L_HAND, work the drawn left hand back from the off-hand gun's own
-                // matrix; while in two-handed clasp (attached to right gun / BONE_R_HAND), read
-                // BONE_L_HAND from the skeleton to detect when the left hand lets go.
-                let hand = if prop.clasp_parent.is_none() {
-                    hand_frame_from_attached(prop.ptr, prop.attached)
-                        .or_else(|| bone_world_frame(me, g_layout::native_mesh::BONE_L_HAND))
-                } else {
-                    bone_world_frame(me, g_layout::native_mesh::BONE_L_HAND)
-                };
-                let Some(hand) = hand else {
-                    return;
-                };
-                let Some(raw_dist) = clasp_grip_distance(hand.0, hand.1, pos, rh_pos) else {
-                    return;
-                };
 
-                if raw_dist < clasp_dist {
-                    if prop.clasp_parent.is_none() {
+                // When Left-Arm Akimbo IK is active, the player's actual left arm & hand hold and
+                // aim the off-hand gun directly on `BONE_L_HAND` — never detach it onto `rh_obj`
+                // floating in mid-air. Only use the legacy right-gun clasp fallback when IK is off.
+                if !self.left_arm_ik {
+                    let clasp_dist = if prop.clasp_parent.is_some() {
+                        wclass.clasp_exit_dist()
+                    } else {
+                        wclass.clasp_enter_dist()
+                    };
+                    // SAFETY: `rh_obj` is a live CObject from `hand_object_info` (checked against the object pool).
+                    let (rh_pos, rh_basis) = unsafe { (engine::position(rh_obj), engine::basis(rh_obj)) };
+                    if !rh_pos.is_finite() {
+                        return;
+                    }
+                    let hand = if prop.clasp_parent.is_none() {
+                        hand_frame_from_attached(prop.ptr, prop.attached)
+                            .or_else(|| bone_world_frame(me, g_layout::native_mesh::BONE_L_HAND))
+                    } else {
+                        bone_world_frame(me, g_layout::native_mesh::BONE_L_HAND)
+                    };
+                    let Some(hand) = hand else {
+                        return;
+                    };
+                    let Some(raw_dist) = clasp_grip_distance(hand.0, hand.1, pos, rh_pos) else {
+                        return;
+                    };
+
+                    if raw_dist < clasp_dist {
+                        if prop.clasp_parent.is_none() {
+                            prop.clasp_pending_ticks = prop.clasp_pending_ticks.saturating_add(1);
+                            if prop.clasp_pending_ticks < CLASP_DEBOUNCE_TICKS {
+                                self.offhand_prop = Some(prop);
+                                return;
+                            }
+                        }
+                        prop.clasp_pending_ticks = 0;
+                        let needs_attach = match prop.clasp_parent {
+                            None => true,
+                            Some(ClaspParent::RightGun(old_rh)) => {
+                                old_rh != rh_obj || self.reattach_needed
+                            }
+                            Some(ClaspParent::RightHand(_)) => self.reattach_needed,
+                        };
+                        if needs_attach {
+                            if let Ok(ped_h) = ped_ent.handle() {
+                                if let Some((parent, pose)) = self.attach_clasp(
+                                    me,
+                                    prop.handle,
+                                    prop.ptr,
+                                    ped_h,
+                                    rh_obj,
+                                    rh_pos,
+                                    rh_basis,
+                                    min_sep,
+                                    user_delta,
+                                ) {
+                                    self.reattach_needed = false;
+                                    prop.clasp_parent = Some(parent);
+                                    prop.attached = pose;
+                                    prop.attached_ms = now;
+                                    self.offhand_prop = Some(prop);
+                                    // SAFETY: live objects (prop is alive, rh_obj came from equip component).
+                                    let guns = unsafe {
+                                        (engine::position(prop.ptr) - engine::position(rh_obj)).length()
+                                    };
+                                    viper::log!(
+                                        "dual-wield: two-handed hold ({wclass:?}, {parent:?}): attached at pos=({:.3},{:.3},{:.3}) rot=({:.1},{:.1},{:.1}) deg (grip_dist={:.3} m, guns={:.3} m)",
+                                        pose.0.x, pose.0.y, pose.0.z,
+                                        pose.1.x.to_degrees(), pose.1.y.to_degrees(), pose.1.z.to_degrees(),
+                                        raw_dist, guns
+                                    );
+                                }
+                            }
+                        } else {
+                            self.offhand_prop = Some(prop);
+                        }
+                        return;
+                    }
+                    if prop.clasp_parent.is_some() {
                         prop.clasp_pending_ticks = prop.clasp_pending_ticks.saturating_add(1);
                         if prop.clasp_pending_ticks < CLASP_DEBOUNCE_TICKS {
                             self.offhand_prop = Some(prop);
                             return;
                         }
-                    }
-                    prop.clasp_pending_ticks = 0;
-                    let needs_attach = match prop.clasp_parent {
-                        None => true,
-                        Some(ClaspParent::RightGun(old_rh)) => {
-                            old_rh != rh_obj || self.reattach_needed
-                        }
-                        Some(ClaspParent::RightHand(_)) => self.reattach_needed,
-                    };
-                    if needs_attach {
-                        if let Ok(ped_h) = ped_ent.handle() {
-                            if let Some((parent, pose)) = self.attach_clasp(
-                                me,
-                                prop.handle,
-                                prop.ptr,
-                                ped_h,
-                                rh_obj,
-                                rh_pos,
-                                rh_basis,
-                                min_sep,
-                                user_delta,
-                            ) {
-                                self.reattach_needed = false;
-                                prop.clasp_parent = Some(parent);
-                                prop.attached = pose;
-                                prop.attached_ms = now;
-                                self.offhand_prop = Some(prop);
-                                // SAFETY: live objects (prop is alive, rh_obj came from equip component).
-                                let guns = unsafe {
-                                    (engine::position(prop.ptr) - engine::position(rh_obj)).length()
-                                };
-                                viper::log!(
-                                    "dual-wield: two-handed hold ({wclass:?}, {parent:?}): attached at pos=({:.3},{:.3},{:.3}) rot=({:.1},{:.1},{:.1}) deg (grip_dist={:.3} m, guns={:.3} m)",
-                                    pose.0.x, pose.0.y, pose.0.z,
-                                    pose.1.x.to_degrees(), pose.1.y.to_degrees(), pose.1.z.to_degrees(),
-                                    raw_dist, guns
-                                );
-                            }
-                        }
-                    } else {
+                        prop.clasp_pending_ticks = 0;
+                        prop.clasp_parent = None;
+                        self.reattach_needed = true;
+                        self.offhand_prop = Some(prop);
+                    } else if prop.clasp_pending_ticks != 0 {
+                        prop.clasp_pending_ticks = 0;
                         self.offhand_prop = Some(prop);
                     }
-                    return;
-                }
-                if prop.clasp_parent.is_some() {
-                    prop.clasp_pending_ticks = prop.clasp_pending_ticks.saturating_add(1);
-                    if prop.clasp_pending_ticks < CLASP_DEBOUNCE_TICKS {
-                        self.offhand_prop = Some(prop);
-                        return;
-                    }
-                    prop.clasp_pending_ticks = 0;
+                } else if prop.clasp_parent.is_some() {
+                    // User just re-enabled Left-Arm IK while in clasp: return gun to BONE_L_HAND.
                     prop.clasp_parent = None;
+                    prop.clasp_pending_ticks = 0;
                     self.reattach_needed = true;
                     self.offhand_prop = Some(prop);
-                } else if prop.clasp_pending_ticks != 0 {
-                    prop.clasp_pending_ticks = 0;
-                    self.offhand_prop = Some(prop);
                 }
+
                 if self.reattach_needed || measured != prop.grip_measured {
                     if let Ok(ped_h) = ped_ent.handle() {
                         self.reattach_needed = false;
@@ -1337,6 +1407,21 @@ impl State {
                             pos.x, pos.y, pos.z, rot.x.to_degrees(), rot.y.to_degrees(), rot.z.to_degrees()
                         );
                     }
+                }
+
+                // Drive live left-arm 2-bone IK + 15-bone mirrored finger grip directly on crSkeleton.
+                if self.left_arm_ik {
+                    let cam = g.gameplay_camera();
+                    let [_cam_right, cam_fwd, _cam_up] = math::basis_of(cam.rotation);
+                    let aim_target = cam.position + cam_fwd * 60.0;
+                    let aiming_now = is_aim_control_active(g, now);
+                    if aiming_now {
+                        self.last_aim_or_shot_ms = now;
+                    }
+                    let want_aim = aiming_now
+                        || (self.last_aim_or_shot_ms != 0
+                            && now.saturating_sub(self.last_aim_or_shot_ms) <= POST_SHOT_AIM_HOLD_MS);
+                    self.arm_ik.update(me, now, want_aim, aim_target, prop.attached.1, min_sep);
                 }
                 return;
             }
@@ -1503,7 +1588,8 @@ impl State {
         self.natives.set_entity_collision(obj_h, false);
         // SAFETY: `rh_obj` is a live CObject from `hand_object_info`.
         let (rh_pos, rh_basis) = unsafe { (engine::position(rh_obj), engine::basis(rh_obj)) };
-        let in_clasp = rh_pos.is_finite()
+        let in_clasp = !self.left_arm_ik
+            && rh_pos.is_finite()
             && bone_world_frame(me, g_layout::native_mesh::BONE_L_HAND)
                 .and_then(|(hp, hb)| clasp_grip_distance(hp, hb, base_pos, rh_pos))
                 .is_some_and(|d| d < wclass.clasp_enter_dist());
@@ -1559,78 +1645,15 @@ impl State {
         );
     }
 
-    fn tick(&mut self, g: &Game<'_>) {
-        let Ok(me) = g.player() else {
-            self.primed = false;
-            self.last_attack_input_ms = 0;
-            self.despawn_prop("no_player");
-            return;
-        };
-
-        self.natives.ensure();
-
-        let now = sys::now_ms();
-        let in_veh = me.vehicle().ok().flatten();
-        let attack_held = is_fire_control_active(g, in_veh.is_some());
-        if attack_held {
-            self.last_attack_input_ms = now;
-        }
-
-        // Weapon objects of requests that were dropped (holstered, weapon changed) arrive late.
-        if self.pending_gun.is_none() {
-            for obj in weapon_object::take_all() {
-                delete_weapon_object(obj, "dropped request");
-            }
-        }
-
-        self.sync_offhand_prop(g, &me);
-
-        let fired_ms = me.last_fired_ms().unwrap_or(0);
-        if !self.primed {
-            self.last_fired_ms = fired_ms;
-            self.primed = true;
-            return;
-        }
-        if fired_ms == 0 || fired_ms == self.last_fired_ms {
-            return;
-        }
-        self.last_fired_ms = fired_ms;
-
-        // Suppress any asynchronous `last_fired_ms` echo produced by our own off-hand shot.
-        if now.saturating_sub(self.last_offhand_shot_ms) < MIN_OFFHAND_INTERVAL_MS {
-            return;
-        }
-
-        if !self.enabled || self.menu_open || g.cutscene_active() {
-            return;
-        }
-        if me.death_state().ok() != Some(DeathState::Alive) {
-            return;
-        }
-
-        // Require the player to actually be pulling (or have just tapped) the fire trigger.
-        let within_grace = self.last_attack_input_ms != 0
-            && now.saturating_sub(self.last_attack_input_ms) <= ATTACK_GRACE_MS;
-        if !attack_held && !within_grace {
-            return;
-        }
-
-        // Require the player to actively hold a dual-wieldable firearm right now.
-        // Never fire when unarmed, holstered, or holding melee/thrown weapons.
-        let Some(held) = me.weapon_in_hand().ok().flatten() else {
-            return;
-        };
-        self.ensure_catalog(g);
-        if !self.is_dual_wieldable_firearm(held) {
-            return;
-        }
-        if in_veh.is_none()
-            && self.natives.equip_comp_fn != 0
-            && hand_object_info(self.natives.equip_comp_fn, me.entity().address()).is_none()
-        {
-            return;
-        }
-
+    fn fire_offhand_shot(
+        &mut self,
+        g: &Game<'_>,
+        me: &Ped<'_>,
+        in_veh: &Option<viper::Vehicle<'_>>,
+        held: Weapon,
+        now: u64,
+        attack_held: bool,
+    ) {
         let weapon = self.active_offhand_weapon(held);
         let muzzle_len = self
             .offhand_prop
@@ -1657,7 +1680,7 @@ impl State {
                         .basis()
                         .ok()
                         .and_then(|b| normalize(b[0]))
-                        .filter(|d| d.dot(cam_fwd) > 0.5)
+                        .filter(|d| d.dot(cam_fwd) > 0.35)
                         .unwrap_or(cam_fwd);
                     prop_pos + barrel_dir * muzzle_len
                 } else {
@@ -1668,18 +1691,32 @@ impl State {
             }
         } else if in_veh.is_some() {
             pos - cam_right * 0.65 + cam_fwd * 0.95 + Vec3::new(0.0, 0.0, 0.55)
-        } else if let Some(hand_pos) = left_hand_world_pos(&me) {
+        } else if let Some(hand_pos) = left_hand_world_pos(me) {
             hand_pos + cam_fwd * muzzle_len
         } else {
             pos - cam_right * 0.38 + cam_fwd * 0.65 + Vec3::new(0.0, 0.0, 0.45)
         };
         let target = cam.position + cam_fwd * 100.0;
 
-        if self.natives
+        if self
+            .natives
             .shoot_bullet(muzzle, target, self.damage(), weapon.hash(), owner, ignore)
         {
             self.last_offhand_shot_ms = now;
+            self.last_aim_or_shot_ms = now;
+            self.arm_ik.trigger_recoil(now);
             self.play_muzzle_flash(g, weapon, muzzle_len);
+            if self.shots <= 5 {
+                viper::log!(
+                    "dual-wield: fired off-hand shot {} (mode={} weapon={:#x} muzzle=({:.2},{:.2},{:.2}))",
+                    self.shots,
+                    if self.alternating_fire { "alternating" } else { "simultaneous" },
+                    weapon.hash(),
+                    muzzle.x,
+                    muzzle.y,
+                    muzzle.z,
+                );
+            }
             // Consume the tap grace window when the trigger isn't held so a single tap fires once.
             if !attack_held {
                 self.last_attack_input_ms = 0;
@@ -1691,6 +1728,121 @@ impl State {
                     self.last_fired_ms = after_ms;
                 }
             }
+        }
+    }
+
+    fn tick(&mut self, g: &Game<'_>) {
+        let Ok(me) = g.player() else {
+            self.primed = false;
+            self.last_clip = None;
+            self.last_attack_input_ms = 0;
+            self.pending_offhand_shot_ms = None;
+            self.despawn_prop("no_player");
+            return;
+        };
+
+        self.natives.ensure();
+
+        let now = sys::now_ms();
+        let in_veh = me.vehicle().ok().flatten();
+        let attack_held = is_fire_control_active(g, in_veh.is_some(), now);
+        if attack_held {
+            self.last_attack_input_ms = now;
+        }
+
+        // Weapon objects of requests that were dropped (holstered, weapon changed) arrive late.
+        if self.pending_gun.is_none() {
+            for obj in weapon_object::take_all() {
+                delete_weapon_object(obj, "dropped request");
+            }
+        }
+
+        self.sync_offhand_prop(g, &me);
+
+        let cur_clip = me.clip_in_hand().ok();
+        let clip_decreased = match (self.last_clip, cur_clip) {
+            (Some(prev), Some(cur)) => cur < prev,
+            _ => false,
+        };
+        self.last_clip = cur_clip;
+
+        // Helper closure check: player must be alive, enabled, not in menu/cutscene, holding a gun.
+        let can_fire = self.enabled
+            && !self.menu_open
+            && !g.cutscene_active()
+            && me.death_state().ok() == Some(DeathState::Alive);
+
+        let held_firearm = if can_fire {
+            me.weapon_in_hand().ok().flatten().and_then(|held| {
+                self.ensure_catalog(g);
+                if !self.is_dual_wieldable_firearm(held) {
+                    return None;
+                }
+                if in_veh.is_none()
+                    && self.natives.equip_comp_fn != 0
+                    && hand_object_info(self.natives.equip_comp_fn, me.entity().address()).is_none()
+                {
+                    return None;
+                }
+                Some(held)
+            })
+        } else {
+            None
+        };
+
+        // Drain any scheduled alternating off-hand shot whose delay has elapsed.
+        if let Some(due_ms) = self.pending_offhand_shot_ms {
+            if let Some(held) = held_firearm {
+                if now >= due_ms {
+                    self.pending_offhand_shot_ms = None;
+                    self.fire_offhand_shot(g, &me, &in_veh, held, now, attack_held);
+                }
+            } else {
+                self.pending_offhand_shot_ms = None;
+            }
+        }
+
+        let fired_ms = me.last_fired_ms().unwrap_or(0);
+        if !self.primed {
+            self.last_fired_ms = fired_ms;
+            self.primed = true;
+            return;
+        }
+
+        let within_grace = self.last_attack_input_ms != 0
+            && now.saturating_sub(self.last_attack_input_ms) <= ATTACK_GRACE_MS;
+
+        let accepted = should_accept_fired_edge(
+            fired_ms,
+            self.last_fired_ms,
+            now,
+            self.last_offhand_shot_ms,
+            attack_held,
+            within_grace,
+            clip_decreased,
+        );
+        if fired_ms != 0 && fired_ms != self.last_fired_ms {
+            self.last_fired_ms = fired_ms;
+        }
+        if !accepted {
+            return;
+        }
+
+        let Some(held) = held_firearm else {
+            return;
+        };
+        self.last_aim_or_shot_ms = now;
+
+        if self.alternating_fire {
+            // If a previous alternating shot was still queued (rapid full-auto), fire it now
+            // before scheduling the next paired shot so we never drop a round.
+            if self.pending_offhand_shot_ms.is_some() {
+                self.pending_offhand_shot_ms = None;
+                self.fire_offhand_shot(g, &me, &in_veh, held, now, attack_held);
+            }
+            self.pending_offhand_shot_ms = Some(now + ALTERNATING_DELAY_MS);
+        } else {
+            self.fire_offhand_shot(g, &me, &in_veh, held, now, attack_held);
         }
     }
 }
@@ -1770,11 +1922,22 @@ impl DualWieldMenu {
             String::from("None (pick one)")
         };
 
+        let fire_mode_label = if st.alternating_fire {
+            "Alternating (Double Trouble)"
+        } else {
+            "Simultaneous"
+        };
+
         let rows = alloc::vec![
             Row::toggle("Dual Wield", st.enabled)
                 .description("Hold and fire a second weapon in your left hand whenever you shoot"),
             Row::toggle("Show Off-Hand Gun", st.show_prop)
                 .description("Visibly attach the second weapon model to your left hand"),
+            Row::toggle("Left-Arm Akimbo IK", st.left_arm_ik)
+                .description("Pose your left arm & fingers to hold and aim the off-hand gun at your crosshair with recoil"),
+            Row::action("Fire Mode")
+                .detail(fire_mode_label)
+                .description("Switch between crisp Alternating (right-left) and Simultaneous dual firing"),
             Row::toggle("Mirror Right-Hand Grip", st.mirror_grip)
                 .description("Hold the off-hand gun the way your right hand holds its gun (off: use the grip profile)"),
             Row::toggle("Mirror Held Weapon (Akimbo)", st.mirror_held)
@@ -1928,6 +2091,45 @@ impl MenuHandler for DualWieldMenu {
                     "Off-Hand Gun Visual: ON"
                 } else {
                     "Off-Hand Gun Visual: OFF"
+                });
+            }
+            Event::Toggled {
+                page: PAGE_MAIN,
+                row: ROW_LEFT_ARM_IK,
+                on,
+            } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.left_arm_ik = on;
+                    st.arm_ik.reset();
+                    st.reattach_needed = true;
+                }
+                let _ = g.store().set("dual_wield.left_arm_ik", on);
+                let _ = g.notify(if on {
+                    "Left-Arm Akimbo IK: ON"
+                } else {
+                    "Left-Arm Akimbo IK: OFF"
+                });
+            }
+            Event::Selected {
+                page: PAGE_MAIN,
+                row: ROW_FIRE_MODE,
+            } => {
+                let alt = {
+                    let mut st = self.state.borrow_mut();
+                    st.alternating_fire = !st.alternating_fire;
+                    st.pending_offhand_shot_ms = None;
+                    st.alternating_fire
+                };
+                let _ = g.store().set("dual_wield.alternating_fire", alt);
+                let refreshed = self.build_main(g);
+                if let Some(p) = menu.page_mut() {
+                    p.set_rows(refreshed.rows);
+                }
+                let _ = g.notify(if alt {
+                    "Fire Mode: Alternating"
+                } else {
+                    "Fire Mode: Simultaneous"
                 });
             }
             Event::Toggled {
@@ -2108,6 +2310,8 @@ fn register(m: &mut Mod) {
             let mut st = s_start.borrow_mut();
             st.enabled = g.store().get_bool("dual_wield.enabled").unwrap_or(false);
             st.show_prop = g.store().get_bool("dual_wield.show_prop").unwrap_or(true);
+            st.left_arm_ik = g.store().get_bool("dual_wield.left_arm_ik").unwrap_or(true);
+            st.alternating_fire = g.store().get_bool("dual_wield.alternating_fire").unwrap_or(true);
             st.mirror_grip = g.store().get_bool("dual_wield.mirror_grip").unwrap_or(true);
             st.mirror_held = g.store().get_bool("dual_wield.mirror_held").unwrap_or(true);
             if let Some(h) = g.store().get_i64("dual_wield.second_hash") {
@@ -2351,6 +2555,29 @@ mod tests {
         for i in 0..3 {
             assert!(b[i].dot(hb[i]) > 0.9999);
         }
+    }
+
+    #[test]
+    fn fired_edge_accepts_taps_and_clip_drops_while_blocking_self_echo() {
+        // Initial shot with trigger tap missed between ticks (last_offhand_shot_ms == 0): MUST fire.
+        assert!(should_accept_fired_edge(1000, 0, 5000, 0, false, false, false));
+
+        // Unchanged or zero timestamp: never fires.
+        assert!(!should_accept_fired_edge(0, 1000, 5000, 0, true, true, true));
+        assert!(!should_accept_fired_edge(1000, 1000, 5000, 0, true, true, true));
+
+        // Echo within MIN_OFFHAND_INTERVAL_MS (65 ms): blocked even if trigger is held.
+        assert!(!should_accept_fired_edge(1040, 1000, 5040, 5000, true, true, false));
+
+        // Echo between 65..150 ms with NO trigger and NO clip drop: blocked.
+        assert!(!should_accept_fired_edge(1100, 1000, 5100, 5000, false, false, false));
+
+        // Real rapid shot between 65..150 ms with trigger held OR clip drop: accepted.
+        assert!(should_accept_fired_edge(1100, 1000, 5100, 5000, true, false, false));
+        assert!(should_accept_fired_edge(1100, 1000, 5100, 5000, false, false, true));
+
+        // Semi-auto tap after SELF_ECHO_WINDOW_MS (150 ms) even if button released between ticks: accepted.
+        assert!(should_accept_fired_edge(1200, 1000, 5200, 5000, false, false, false));
     }
 
     #[test]

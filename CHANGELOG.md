@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.12-beta.5
+
+- **Fixed: left hand now actually grips and aims the off-hand gun (true Left-Arm Akimbo IK + 15-bone mirrored finger grip).**
+  - Previously, the off-hand gun clipped through an open/relaxed left hand, and during aiming the mod detached the off-hand gun onto the right-hand weapon floating 28 cm in mid-air while the player's actual left arm stayed in GTA VI's single-weapon two-handed aim pose.
+  - Added live RAGE9 `crSkeleton` posing (`src/arm_ik.rs`): mirrors all 15 right-hand finger bones (`SKEL_R_Finger00..42` -> `SKEL_L_Finger00..42`) onto the left hand so the player visibly grips the off-hand weapon in idle, walking, aiming, and firing; solves analytic 2-bone left-arm IK (`SKEL_L_UpperArm -> SKEL_L_Forearm -> SKEL_L_Hand`) to raise the left arm into a true akimbo stance aiming directly at the crosshair whenever aiming or shooting, with a decaying left-arm & wrist recoil kick on every off-hand shot.
+  - Kept the off-hand gun attached directly to `BONE_L_HAND` whenever Left-Arm Akimbo IK is active (toggleable in the menu; legacy right-gun clasp fallback preserved when IK is turned off).
+- **Fixed: off-hand firing no longer drops semi-auto taps or controller shots, and adds Alternating (Double Trouble) fire mode.**
+  - Previously, brief semi-auto taps between ticks or controller trigger pulls could be silently dropped by the strict trigger-grace gate, and simultaneous firing masked the off-hand shot behind the right-hand gunshot.
+  - Added direct controller trigger (`right_trigger` / `left_trigger`) detection, ammo-clip decrement verification, and a self-echo-safe `last_fired_ms` edge filter so every player shot reliably fires the off-hand weapon.
+  - Added **Fire Mode: Alternating (Double Trouble) / Simultaneous** (default: Alternating with a crisp 75 ms cadence, recoil kick, audible shot, and barrel-tip muzzle flash).
+- Thanks to **.lovelly.** for the detailed report and reference!
+
 ## v0.2.12-beta.4
 
 - **Fixed: off-hand gun going off-angle, snapping to the shoulder, or refitting every 150 ms during two-handed aiming and diving.**
