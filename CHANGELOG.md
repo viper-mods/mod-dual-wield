@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.12-beta.6
+
+- **Fixed: off-hand pistol aiming/firing angle now stays strictly aligned with the right-hand pistol and crosshair.**
+  - Previously, Left-Arm Akimbo IK aimed open-loop at `cam + 60m` with a hardcoded vertical up axis, a large `14°` recoil kick over `150 ms`, and a `16 ms` tick period that could skip frames on 60+ FPS displays — leaving the off-hand pistol pitched slightly upward (`~10°–15°`) and yawed slightly right (`~5°–8°`) relative to the right-hand pistol during aiming and firing.
+  - Now matches the live right-hand weapon's exact barrel direction and sights-up cant (`select_aim_gun_basis`, falling back cleanly to `cam_fwd` during reloads/transitions), adds a damped/clamped gun-local closed-loop alignment correction against the drawn off-hand gun's live matrix (`engine::basis(prop.ptr)`) to cancel any residual post-IK pitch/yaw/roll bias, uses `parent_obj_rot` for `SKEL_L_Hand`, tunes off-hand recoil to a crisp `5.5°` / `115 ms` matching the right-hand pistol, and runs at native frame rate (`g.every(1, ...)`).
+- Thanks to **jordan23** for the beta.5 clip and feedback!
+
 ## v0.2.12-beta.5
 
 - **Fixed: left hand now actually grips and aims the off-hand gun (true Left-Arm Akimbo IK + 15-bone mirrored finger grip).**

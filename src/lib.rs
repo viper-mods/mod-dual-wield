@@ -1401,6 +1401,7 @@ impl State {
                         prop.grip_measured = measured;
                         prop.attached = (pos, rot);
                         prop.attached_ms = now;
+                        self.arm_ik.reset_alignment_correction();
                         self.offhand_prop = Some(prop);
                         viper::log!(
                             "dual-wield: re-attached off-hand gun (measured grip={measured}) pos=({:.3},{:.3},{:.3}) rot=({:.1},{:.1},{:.1}) deg",
@@ -1421,7 +1422,21 @@ impl State {
                     let want_aim = aiming_now
                         || (self.last_aim_or_shot_ms != 0
                             && now.saturating_sub(self.last_aim_or_shot_ms) <= POST_SHOT_AIM_HOLD_MS);
-                    self.arm_ik.update(me, now, want_aim, aim_target, prop.attached.1, min_sep);
+                    // SAFETY: `rh_obj` and `prop.ptr` are live CObjects verified against the object pool.
+                    let rh_basis = unsafe { engine::basis(rh_obj) };
+                    let prop_basis = unsafe { engine::basis(prop.ptr) };
+                    let target_gun_world = arm_ik::select_aim_gun_basis(cam_fwd, Some(rh_basis));
+                    let prop_settled = now.saturating_sub(prop.attached_ms) >= ATTACH_SETTLE_MS;
+                    self.arm_ik.update(
+                        me,
+                        now,
+                        want_aim,
+                        aim_target,
+                        target_gun_world,
+                        prop_settled.then_some(prop_basis),
+                        prop.attached.1,
+                        min_sep,
+                    );
                 }
                 return;
             }
@@ -2351,7 +2366,7 @@ fn register(m: &mut Mod) {
             st.primed = false;
         }
         let s_tick = Rc::clone(&s_start);
-        g.every(16, move |g| {
+        g.every(1, move |g| {
             s_tick.borrow_mut().tick(g);
             Ok(Flow::Continue)
         });

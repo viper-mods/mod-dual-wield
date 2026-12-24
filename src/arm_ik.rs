@@ -50,9 +50,20 @@ pub const FINGER_PAIRS: [(u32, u32); 15] = [
 ];
 
 /// Duration of the decaying left-arm recoil kick after an off-hand shot (ms).
-pub const RECOIL_DURATION_MS: u64 = 150;
+pub const RECOIL_DURATION_MS: u64 = 115;
 /// Peak recoil kick-up window (ms).
-const RECOIL_ATTACK_MS: u64 = 25;
+const RECOIL_ATTACK_MS: u64 = 20;
+/// Peak off-hand muzzle flip on each shot (degrees), matched to GTA VI's right-hand pistol kick.
+const RECOIL_PEAK_PITCH_DEG: f32 = 5.5;
+/// Closed-loop alignment correction filter gain per frame.
+const CORR_SLERP_ALPHA: f32 = 0.25;
+/// Reject single-frame closed-loop error samples larger than 35 deg (`cos(17.5 deg)`).
+const MAX_MEAS_HALF_COS: f32 = 0.9537;
+/// Clamp steady-state closed-loop correction to at most 25 deg (`cos(12.5 deg)`, `sin(12.5 deg)`).
+const MAX_CORR_HALF_COS: f32 = 0.9763;
+const MAX_CORR_HALF_SIN: f32 = 0.2164;
+/// Maximum elapsed time between consecutive ticks for closed-loop alignment sampling (ms).
+const CORR_MAX_DT_MS: u64 = 60;
 
 #[inline]
 fn abs_f32(x: f32) -> f32 {
@@ -221,21 +232,110 @@ pub fn solve_two_bone_ik(
     (elbow.is_finite() && hand.is_finite()).then_some((elbow, hand))
 }
 
-/// Computes the desired object-space `SKEL_L_Hand` rotation quaternion so that an off-hand gun
-/// attached with `grip_rot_rad` (`ROT_ZXY`, barrel along `+X`, sights along `+Z`) points its
-/// barrel along `aim_dir_obj` with sights upright (`+Z`), plus optional `recoil_pitch_rad` kick-up.
-pub fn hand_aim_quat_obj(
-    aim_dir_obj: Vec3,
-    grip_rot_rad: Vec3,
-    recoil_pitch_rad: f32,
+/// Converts a unit quaternion to its 3x3 column basis `[bx, by, bz]`.
+fn quat_to_basis(q: [f32; 4]) -> [Vec3; 3] {
+    let q = quat_normalize(q);
+    [
+        v3(quat_rotate_vec3(q, [1.0, 0.0, 0.0])),
+        v3(quat_rotate_vec3(q, [0.0, 1.0, 0.0])),
+        v3(quat_rotate_vec3(q, [0.0, 0.0, 1.0])),
+    ]
+}
+
+/// Applies a gun-local rotation quaternion `q` to world/object gun basis `g` (`G * R(q)`).
+pub fn apply_gun_local_quat(g: [Vec3; 3], q: [f32; 4]) -> [Vec3; 3] {
+    let c = quat_to_basis(q);
+    let mul_col = |v: Vec3| g[0] * v.x + g[1] * v.y + g[2] * v.z;
+    [mul_col(c[0]), mul_col(c[1]), mul_col(c[2])]
+}
+
+/// Clamps a unit quaternion's rotation angle to at most the half-angle `(max_half_cos, max_half_sin)`.
+pub fn clamp_quat_angle(q: [f32; 4], max_half_cos: f32, max_half_sin: f32) -> [f32; 4] {
+    let mut q = quat_normalize(q);
+    if q[3] < 0.0 {
+        q = [-q[0], -q[1], -q[2], -q[3]];
+    }
+    if q[3] >= max_half_cos {
+        return q;
+    }
+    let v_len = sqrt_f32(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
+    if v_len <= 1e-6 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let scale = max_half_sin / v_len;
+    quat_normalize([q[0] * scale, q[1] * scale, q[2] * scale, max_half_cos])
+}
+
+/// Computes the gun-local closed-loop alignment correction quaternion `M = G_actual^T * G_cmd`
+/// that cancels systematic pitch/yaw/roll bias between the commanded gun basis `cmd_world` and
+/// the game's actual drawn off-hand gun basis `actual_world`.
+///
+/// Returns `None` if either basis is degenerate or the measured angle exceeds the outlier gate.
+pub fn measure_alignment_correction(
+    actual_world: [Vec3; 3],
+    cmd_world: [Vec3; 3],
 ) -> Option<[f32; 4]> {
-    let mut fwd = normalize(aim_dir_obj)?;
-    let up_ref = if abs_f32(fwd.z) < 0.96 {
+    let ax = normalize(actual_world[0])?;
+    let az = normalize(actual_world[2] - ax * actual_world[2].dot(ax))?;
+    let ay = cross(az, ax);
+    if ay.dot(actual_world[1]) < 0.9 {
+        return None;
+    }
+    let col = |v: Vec3| Vec3::new(ax.dot(v), ay.dot(v), az.dot(v));
+    let m0 = normalize(col(cmd_world[0]))?;
+    let m2 = normalize(col(cmd_world[2]) - m0 * col(cmd_world[2]).dot(m0))?;
+    let m1 = cross(m2, m0);
+    if m1.dot(col(cmd_world[1])) < 0.9 {
+        return None;
+    }
+    let mut q = quat_from_basis([m0, m1, m2]);
+    if q[3] < 0.0 {
+        q = [-q[0], -q[1], -q[2], -q[3]];
+    }
+    (q[3] >= MAX_MEAS_HALF_COS).then_some(q)
+}
+
+/// Builds the desired world-space off-hand gun basis `[fwd (+X), side (+Y), up (+Z)]`.
+///
+/// Whenever the right-hand gun (`rh_basis`) is aimed forward (`rx.dot(cam_fwd) > 0.75`) and
+/// upright (`rz.z > 0.25`), matches the right-hand gun's exact barrel direction and sights-up
+/// cant so both pistols stay strictly parallel to each other and the crosshair. Otherwise falls
+/// back to `cam_fwd` with vertical world-up (zero parallax bias).
+pub fn select_aim_gun_basis(
+    cam_fwd: Vec3,
+    rh_basis: Option<[Vec3; 3]>,
+) -> Option<[Vec3; 3]> {
+    let cam_n = normalize(cam_fwd)?;
+    if let Some([rx, _ry, rz]) = rh_basis {
+        if let (Some(fwd), Some(up_raw)) = (normalize(rx), normalize(rz)) {
+            if fwd.dot(cam_n) > 0.75 && up_raw.z > 0.25 {
+                if let Some(side) = normalize(cross(up_raw, fwd)) {
+                    let up = normalize(cross(fwd, side))?;
+                    return Some([fwd, side, up]);
+                }
+            }
+        }
+    }
+    let up_ref = if abs_f32(cam_n.z) < 0.96 {
         Vec3::new(0.0, 0.0, 1.0)
     } else {
         Vec3::new(0.0, -1.0, 0.0)
     };
-    let side = normalize(cross(up_ref, fwd))?;
+    let side = normalize(cross(up_ref, cam_n))?;
+    let up = normalize(cross(cam_n, side))?;
+    Some([cam_n, side, up])
+}
+
+/// Computes the desired object-space `SKEL_L_Hand` rotation quaternion so that an off-hand gun
+/// attached with `grip_rot_rad` (`ROT_ZXY`, barrel along `+X`, sights along `+Z`) matches
+/// `gun_basis_obj = [fwd (+X), side (+Y), up (+Z)]`, plus optional `recoil_pitch_rad` kick-up.
+pub fn hand_aim_quat_from_gun_basis(
+    gun_basis_obj: [Vec3; 3],
+    grip_rot_rad: Vec3,
+    recoil_pitch_rad: f32,
+) -> Option<[f32; 4]> {
+    let mut fwd = normalize(gun_basis_obj[0])?;
+    let side = normalize(gun_basis_obj[1] - fwd * gun_basis_obj[1].dot(fwd))?;
     let mut up = normalize(cross(fwd, side))?;
 
     // Apply upward recoil pitch around the gun's side axis (+Y = shooter's left):
@@ -271,6 +371,25 @@ pub fn hand_aim_quat_obj(
     Some(quat_from_basis([h_x, h_y, h_z]))
 }
 
+/// Computes the desired object-space `SKEL_L_Hand` rotation quaternion so that an off-hand gun
+/// attached with `grip_rot_rad` (`ROT_ZXY`, barrel along `+X`, sights along `+Z`) points its
+/// barrel along `aim_dir_obj` with sights upright (`+Z`), plus optional `recoil_pitch_rad` kick-up.
+pub fn hand_aim_quat_obj(
+    aim_dir_obj: Vec3,
+    grip_rot_rad: Vec3,
+    recoil_pitch_rad: f32,
+) -> Option<[f32; 4]> {
+    let fwd = normalize(aim_dir_obj)?;
+    let up_ref = if abs_f32(fwd.z) < 0.96 {
+        Vec3::new(0.0, 0.0, 1.0)
+    } else {
+        Vec3::new(0.0, -1.0, 0.0)
+    };
+    let side = normalize(cross(up_ref, fwd))?;
+    let up = normalize(cross(fwd, side))?;
+    hand_aim_quat_from_gun_basis([fwd, side, up], grip_rot_rad, recoil_pitch_rad)
+}
+
 /// Computes the mirrored left-hand target position in ped object space from the right arm's
 /// current reach, enforcing at least `min_sep` lateral separation from `r_hand`.
 pub fn mirrored_akimbo_hand_target(
@@ -299,8 +418,8 @@ pub fn mirrored_akimbo_hand_target(
 
     // Apply decaying recoil kickback along `-aim_dir` and slightly upward (`+Z`).
     if recoil_amount > 1e-4 {
-        target = target - aim_dir_obj * (0.045 * recoil_amount)
-            + Vec3::new(0.0, 0.0, 0.020 * recoil_amount);
+        target = target - aim_dir_obj * (0.028 * recoil_amount)
+            + Vec3::new(0.0, 0.0, 0.010 * recoil_amount);
     }
     target
 }
@@ -362,6 +481,11 @@ pub struct LeftArmIk {
     aim_blend: f32,
     last_tick_ms: u64,
     recoil_start_ms: u64,
+    /// Filtered gun-local closed-loop correction quaternion canceling any residual post-IK
+    /// pitch/yaw/roll bias between the commanded and drawn off-hand weapon basis.
+    aim_corr_q: [f32; 4],
+    /// Commanded world-space gun basis from the previous steady aiming frame `(timestamp_ms, basis)`.
+    last_cmd_world: Option<(u64, [Vec3; 3])>,
     logged_init: bool,
 }
 
@@ -372,6 +496,8 @@ impl LeftArmIk {
             aim_blend: 0.0,
             last_tick_ms: 0,
             recoil_start_ms: 0,
+            aim_corr_q: [0.0, 0.0, 0.0, 1.0],
+            last_cmd_world: None,
             logged_init: false,
         }
     }
@@ -381,11 +507,18 @@ impl LeftArmIk {
         self.recoil_start_ms = now_ms.max(1);
     }
 
+    /// Clears the learned closed-loop alignment correction (e.g. after re-attaching the gun).
+    pub fn reset_alignment_correction(&mut self) {
+        self.aim_corr_q = [0.0, 0.0, 0.0, 1.0];
+        self.last_cmd_world = None;
+    }
+
     /// Resets transient blend state (e.g. when dual wield is toggled off or player changes).
     pub fn reset(&mut self) {
         self.aim_blend = 0.0;
         self.last_tick_ms = 0;
         self.recoil_start_ms = 0;
+        self.reset_alignment_correction();
     }
 
     fn ensure_cache(&mut self, skel: usize, view: &SkeletonBufferView) -> Option<&ArmBoneCache> {
@@ -442,7 +575,8 @@ impl LeftArmIk {
 
     /// Applies the mirrored 15-bone left-hand finger grip (always while holding an off-hand gun)
     /// and, when `want_aim` is true (or blending out), solves 2-bone left-arm IK aiming directly
-    /// at `aim_target_world` with recoil kickback.
+    /// along `target_gun_world` (aligned to the right-hand weapon / crosshair) with closed-loop
+    /// feedback from `actual_gun_world` and crisp recoil kickback.
     ///
     /// Returns `true` if the skeleton was posed this tick.
     #[allow(clippy::too_many_arguments)]
@@ -452,6 +586,8 @@ impl LeftArmIk {
         now_ms: u64,
         want_aim: bool,
         aim_target_world: Vec3,
+        target_gun_world: Option<[Vec3; 3]>,
+        actual_gun_world: Option<[Vec3; 3]>,
         grip_rot_rad: Vec3,
         min_sep: f32,
     ) -> bool {
@@ -496,12 +632,34 @@ impl LeftArmIk {
 
         let blend = self.aim_blend;
 
+        // Closed-loop alignment update: compare the game's actual drawn off-hand gun basis
+        // against the steady basis we commanded on the previous frame to cancel any residual
+        // post-IK pitch/yaw/roll bias.
+        if blend >= 0.99 && recoil < 0.01 {
+            if let (Some((prev_ms, last_cmd)), Some(actual)) =
+                (self.last_cmd_world, actual_gun_world)
+            {
+                if now_ms.saturating_sub(prev_ms) <= CORR_MAX_DT_MS {
+                    if let Some(q_meas) = measure_alignment_correction(actual, last_cmd) {
+                        let filtered = quat_slerp(self.aim_corr_q, q_meas, CORR_SLERP_ALPHA);
+                        self.aim_corr_q =
+                            clamp_quat_angle(filtered, MAX_CORR_HALF_COS, MAX_CORR_HALF_SIN);
+                    }
+                }
+            }
+        } else {
+            self.last_cmd_world = None;
+        }
+
         // 1. Left-arm 2-bone IK + crosshair wrist aiming (when aiming, shooting, or blending out).
         if blend > 0.01 {
             if let (Ok(ped_pos), Ok([ped_right, ped_fwd, ped_up])) = (me.position(), me.basis()) {
                 let world_to_obj = |w: Vec3| -> Vec3 {
                     let d = w - ped_pos;
                     Vec3::new(d.dot(ped_right), d.dot(ped_fwd), d.dot(ped_up))
+                };
+                let dir_world_to_obj = |v: Vec3| -> Vec3 {
+                    Vec3::new(v.dot(ped_right), v.dot(ped_fwd), v.dot(ped_up))
                 };
                 let aim_target_obj = world_to_obj(aim_target_world);
 
@@ -611,21 +769,40 @@ impl LeftArmIk {
                             }
                         }
 
-                        // 1c. Pose SKEL_L_Hand: point off-hand gun barrel (+X) straight at crosshair.
+                        // 1c. Pose SKEL_L_Hand: align off-hand gun barrel (+X) and sights (+Z)
+                        // with the right-hand weapon / crosshair, applying closed-loop alignment
+                        // compensation and subtle shot recoil.
                         if let (Some(lf_after), Some(lh_after)) =
                             (view.read_object(lf_slot), view.read_object(lh_slot))
                         {
                             let cur_hand =
                                 Vec3::new(lh_after.trans[0], lh_after.trans[1], lh_after.trans[2]);
-                            let aim_dir = aim_target_obj - cur_hand;
-                            let recoil_pitch_rad = recoil * 14.0f32.to_radians();
-                            if let Some(target_h_obj) =
+                            let recoil_pitch_rad = recoil * RECOIL_PEAK_PITCH_DEG.to_radians();
+                            let target_h_obj = if let Some(tgt_world) = target_gun_world {
+                                let cmd_world = apply_gun_local_quat(tgt_world, self.aim_corr_q);
+                                if blend >= 0.99 && recoil < 0.01 {
+                                    self.last_cmd_world = Some((now_ms, cmd_world));
+                                } else {
+                                    self.last_cmd_world = None;
+                                }
+                                let cmd_obj = [
+                                    dir_world_to_obj(cmd_world[0]),
+                                    dir_world_to_obj(cmd_world[1]),
+                                    dir_world_to_obj(cmd_world[2]),
+                                ];
+                                hand_aim_quat_from_gun_basis(cmd_obj, grip_rot_rad, recoil_pitch_rad)
+                            } else {
+                                self.last_cmd_world = None;
+                                let aim_dir = aim_target_obj - cur_hand;
                                 hand_aim_quat_obj(aim_dir, grip_rot_rad, recoil_pitch_rad)
-                            {
+                            };
+                            if let Some(target_h_obj) = target_h_obj {
                                 let final_h_obj = quat_slerp(lh_after.rot, target_h_obj, blend);
+                                let hand_parent_rot =
+                                    parent_obj_rot(&view, l_hand).unwrap_or(lf_after.rot);
                                 if let Some(mut lh_local) = view.read_local(lh_slot) {
                                     lh_local.rot = quat_normalize(quat_mul(
-                                        quat_conj(lf_after.rot),
+                                        quat_conj(hand_parent_rot),
                                         final_h_obj,
                                     ));
                                     view.write_local(lh_slot, lh_local);
@@ -671,17 +848,6 @@ fn parent_obj_rot(view: &SkeletonBufferView, bone_idx: usize) -> Option<[f32; 4]
         Some(p) => view.bone_to_slot(p).and_then(|s| view.read_object(s)).map(|t: TransformV| t.rot),
         None => Some(view.read_root().rot),
     }
-}
-
-/// Converts a unit quaternion to its 3x3 column basis (used in tests).
-#[cfg(test)]
-fn quat_to_basis(q: [f32; 4]) -> [Vec3; 3] {
-    let q = quat_normalize(q);
-    [
-        v3(quat_rotate_vec3(q, [1.0, 0.0, 0.0])),
-        v3(quat_rotate_vec3(q, [0.0, 1.0, 0.0])),
-        v3(quat_rotate_vec3(q, [0.0, 0.0, 1.0])),
-    ]
 }
 
 #[cfg(test)]
@@ -779,7 +945,7 @@ mod tests {
     fn recoil_envelope_peaks_and_decays_to_zero() {
         assert_eq!(recoil_envelope(0), 0.0);
         assert!(recoil_envelope(RECOIL_ATTACK_MS) > 0.99);
-        assert!(recoil_envelope(80) > 0.2 && recoil_envelope(80) < 0.6);
+        assert!(recoil_envelope(60) > 0.2 && recoil_envelope(60) < 0.6);
         assert_eq!(recoil_envelope(RECOIL_DURATION_MS), 0.0);
         assert_eq!(recoil_envelope(RECOIL_DURATION_MS + 50), 0.0);
     }
@@ -795,7 +961,100 @@ mod tests {
         assert!(r_hand.x - t0.x >= 0.279, "must keep >= 28cm separation: {t0:?}");
 
         let t1 = mirrored_akimbo_hand_target(l_sh, r_sh, r_hand, aim, 0.28, 1.0);
-        assert!(t1.y < t0.y - 0.04, "recoil must pull hand back");
-        assert!(t1.z > t0.z + 0.015, "recoil must kick hand up");
+        assert!(t1.y < t0.y - 0.025, "recoil must pull hand back");
+        assert!(t1.z > t0.z + 0.008, "recoil must kick hand up");
+    }
+
+    #[test]
+    fn select_aim_gun_basis_matches_right_hand_when_aimed_and_falls_back_to_cam() {
+        let cam_fwd = normalize(Vec3::new(0.0, 1.0, 0.0)).unwrap();
+        // Right-hand pistol aimed slightly right (4 deg) and slightly down (3 deg) with slight cant.
+        let rh_fwd = normalize(Vec3::new(0.07, 0.996, -0.05)).unwrap();
+        let rh_up = normalize(Vec3::new(0.08, 0.05, 0.995)).unwrap();
+        let rh_side = normalize(cross(rh_up, rh_fwd)).unwrap();
+        let rh_up = normalize(cross(rh_fwd, rh_side)).unwrap();
+
+        let sel = select_aim_gun_basis(cam_fwd, Some([rh_fwd, rh_side, rh_up])).unwrap();
+        assert!(sel[0].dot(rh_fwd) > 0.9999, "must match right-hand barrel");
+        assert!(sel[2].dot(rh_up) > 0.9999, "must match right-hand sights up");
+
+        // When right-hand gun points sideways (e.g. mid-reload), must fall back to cam_fwd.
+        let reload_rh = [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ];
+        let fb = select_aim_gun_basis(cam_fwd, Some(reload_rh)).unwrap();
+        assert!(fb[0].dot(cam_fwd) > 0.9999, "must fall back to cam_fwd");
+        assert!(fb[2].z > 0.999, "fallback must keep sights upright");
+    }
+
+    #[test]
+    fn closed_loop_alignment_cancels_pitch_up_and_yaw_right_bias() {
+        // Simulate a systematic +12 deg pitch-up and +6 deg yaw-right bias on the off-hand gun.
+        let target = [
+            Vec3::new(0.0, 1.0, 0.0),  // +X barrel North
+            Vec3::new(-1.0, 0.0, 0.0), // +Y gun left = West
+            Vec3::new(0.0, 0.0, 1.0),  // +Z sights Up
+        ];
+        // Gun-local bias: +12 deg pitch (around +Y) and -6 deg yaw (rightward, around +Z).
+        let bias_q = quat_from_euler(0.0, 12.0f32.to_radians(), -6.0f32.to_radians());
+
+        // 1. Gun-local (right-multiplied) bias: G_actual = G_cmd * E.
+        let mut corr = [0.0, 0.0, 0.0, 1.0];
+        let mut actual = target;
+        for _ in 0..24 {
+            let cmd = apply_gun_local_quat(target, corr);
+            actual = apply_gun_local_quat(cmd, bias_q);
+            let meas = measure_alignment_correction(actual, cmd).expect("within 35 deg gate");
+            corr = clamp_quat_angle(
+                quat_slerp(corr, meas, CORR_SLERP_ALPHA),
+                MAX_CORR_HALF_COS,
+                MAX_CORR_HALF_SIN,
+            );
+        }
+        assert!(
+            actual[0].dot(target[0]) > 0.99999,
+            "barrel must converge to exact target: actual={:?}",
+            actual[0]
+        );
+        assert!(
+            actual[2].dot(target[2]) > 0.99999,
+            "sights must converge to exact target: actual={:?}",
+            actual[2]
+        );
+
+        // 2. Object-space (left-multiplied) bias: G_actual = E_obj * G_cmd.
+        let mut corr_l = [0.0, 0.0, 0.0, 1.0];
+        let mut actual_l = target;
+        for _ in 0..24 {
+            let cmd = apply_gun_local_quat(target, corr_l);
+            actual_l = [
+                v3(quat_rotate_vec3(bias_q, to_arr(cmd[0]))),
+                v3(quat_rotate_vec3(bias_q, to_arr(cmd[1]))),
+                v3(quat_rotate_vec3(bias_q, to_arr(cmd[2]))),
+            ];
+            let meas = measure_alignment_correction(actual_l, cmd).expect("within 35 deg gate");
+            corr_l = clamp_quat_angle(
+                quat_slerp(corr_l, meas, CORR_SLERP_ALPHA),
+                MAX_CORR_HALF_COS,
+                MAX_CORR_HALF_SIN,
+            );
+        }
+        assert!(
+            actual_l[0].dot(target[0]) > 0.99999,
+            "left-multiplied bias must also converge: actual={:?}",
+            actual_l[0]
+        );
+
+        // 3. Outlier (> 35 deg) must be rejected cleanly.
+        let huge_bias = quat_from_euler(0.0, 50.0f32.to_radians(), 0.0);
+        let bad_actual = apply_gun_local_quat(target, huge_bias);
+        assert!(measure_alignment_correction(bad_actual, target).is_none());
+
+        // 4. Clamping must cap correction angle at 25 deg.
+        let big_q = quat_from_euler(0.0, 32.0f32.to_radians(), 0.0);
+        let clamped = clamp_quat_angle(big_q, MAX_CORR_HALF_COS, MAX_CORR_HALF_SIN);
+        assert!(abs_f32(clamped[3] - MAX_CORR_HALF_COS) < 1e-3);
     }
 }
